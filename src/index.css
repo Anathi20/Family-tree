@@ -1,0 +1,30 @@
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Source+Sans+3:wght@400;500;600&display=swap');
+
+:root {
+  color: #1f1c1c;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: 'Source Sans 3', Tahoma, Geneva, Verdana, sans-serif;
+  color: #1f1c1c;
+  background: radial-gradient(circle at 14% 8%, #f7d8b7 0%, transparent 18%),
+    radial-gradient(circle at 90% 14%, #efd5bc 0%, transparent 24%),
+    #ece4d9;
+  min-height: 100vh;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: 'Fraunces', Georgia, 'Times New Roman', serif;
+}
+
+#root {
+  min-height: 100vh;
+}

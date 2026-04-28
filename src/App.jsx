@@ -1,0 +1,3850 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import './App.css'
+import { login as apiLogin, register as apiRegister, getUserData as apiGetUserData, saveUserData as apiSaveUserData, googleSignIn, setAuthToken as apiSetAuthToken, clearAuthToken as apiClearAuthToken } from './api.js'
+
+const INVITE_EXPIRY_DAYS = 14
+const DEFAULT_TIMEZONE = 'Africa/Johannesburg'
+const APP_NAME = 'Ubani Ka Bani'
+const CURRENT_USER = {
+  id: 'u-owner',
+  fullName: 'Tree Owner',
+}
+const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || ''
+
+function id(prefix) {
+  return `${prefix}-${Math.random().toString(36).slice(2, 8)}-${Date.now()}`
+}
+
+function toDate(value) {
+  if (!value) return null
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function calculateAge(dateOfBirth, dateOfDeath, dateOfBirthYearEstimate) {
+  const birth = toDate(dateOfBirth)
+  const end = toDate(dateOfDeath) || new Date()
+
+  if (!birth) {
+    const estimatedYear = Number(dateOfBirthYearEstimate)
+    if (!Number.isFinite(estimatedYear)) return null
+    const ageFromYear = end.getFullYear() - estimatedYear
+    return ageFromYear >= 0 ? ageFromYear : null
+  }
+
+  let age = end.getFullYear() - birth.getFullYear()
+  const hadBirthday =
+    end.getMonth() > birth.getMonth() ||
+    (end.getMonth() === birth.getMonth() && end.getDate() >= birth.getDate())
+  if (!hadBirthday) age -= 1
+  return age >= 0 ? age : null
+}
+
+function fullName(person) {
+  return `${person.firstName} ${person.surname}`.trim()
+}
+
+function initials(person) {
+  const first = person.firstName?.[0] || ''
+  const second = person.surname?.[0] || ''
+  return `${first}${second}`.toUpperCase()
+}
+
+function iso(daysFromNow) {
+  const date = new Date()
+  date.setDate(date.getDate() + daysFromNow)
+  return date.toISOString().slice(0, 10)
+}
+
+function isPendingStatus(status) {
+  return status === 'pending'
+}
+
+const seedPeople = []
+
+const seedRelationships = []
+
+const seedInvitations = []
+
+const seedClanNames = []
+
+const seedLifeEvents = []
+
+const seedPhotos = []
+
+const authStorageKey = 'familyTree.authToken'
+
+function hashPassword(password) {
+  let hash = 0
+  for (let i = 0; i < password.length; i += 1) {
+    hash = (hash << 5) - hash + password.charCodeAt(i)
+    hash |= 0
+  }
+  return hash.toString(36)
+}
+
+function decodeJwt(token) {
+  if (!token) return null
+  const [, payload] = token.split('.')
+  if (!payload) return null
+  try {
+    return JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')))
+  } catch {
+    return null
+  }
+}
+
+function getInitialAuthToken() {
+  if (typeof window === 'undefined') return ''
+  return window.localStorage.getItem(authStorageKey) || ''
+}
+
+function resetAppState() {
+  return {
+    familyTrees: [],
+    activeTreeId: '',
+    people: seedPeople,
+    relationships: seedRelationships,
+    invitations: seedInvitations,
+    photos: seedPhotos,
+    clanNames: seedClanNames,
+    lifeEvents: seedLifeEvents,
+    treeLinkRequests: [],
+    auditLog: [],
+    notificationPreferences: {
+      remindersWindowDays: 7,
+      sendTime: '08:00',
+      showAgeOnBirthday: true,
+      channels: ['email', 'in_app'],
+    },
+    notificationLog: [],
+    hiddenCards: {},
+    selectedPersonId: '',
+  }
+}
+
+function loadInitialAppState() {
+  return { authToken: getInitialAuthToken() }
+}
+
+function isExpired(expiresAt) {
+  if (!expiresAt) return false
+  return new Date(expiresAt).getTime() < Date.now()
+}
+
+function nextBirthday(person) {
+  if (!person.dateOfBirth || person.deceased) return null
+  const today = new Date()
+  const birth = toDate(person.dateOfBirth)
+  if (!birth) return null
+  const next = new Date(today.getFullYear(), birth.getMonth(), birth.getDate())
+  if (next < today) next.setFullYear(today.getFullYear() + 1)
+  const diff = Math.ceil((next.getTime() - today.getTime()) / (24 * 60 * 60 * 1000))
+  return { date: next.toISOString().slice(0, 10), inDays: diff }
+}
+
+function relationshipSummary(personId, relationships, peopleById) {
+  const parents = relationships.filter((r) => r.type === 'parent' && r.childId === personId)
+  const children = relationships.filter((r) => r.type === 'parent' && r.parentId === personId)
+  const spouses = relationships.filter(
+    (r) => r.type === 'spouse' && (r.personAId === personId || r.personBId === personId),
+  )
+  const parentIds = new Set(parents.map((r) => r.parentId))
+  const siblingIds = Array.from(
+    new Set(
+      relationships
+        .filter((r) => r.type === 'parent' && parentIds.has(r.parentId) && r.childId !== personId)
+        .map((r) => r.childId),
+    ),
+  )
+  return {
+    parents: parents.map((r) => peopleById[r.parentId]).filter(Boolean),
+    children: children.map((r) => peopleById[r.childId]).filter(Boolean),
+    spouses: spouses
+      .map((r) => (r.personAId === personId ? peopleById[r.personBId] : peopleById[r.personAId]))
+      .filter(Boolean),
+    siblings: siblingIds.map((siblingId) => peopleById[siblingId]).filter(Boolean),
+  }
+}
+
+function isChildOfSpousePair(personId, relationships) {
+  const parentIds = relationships
+    .filter((relationship) => relationship.type === 'parent' && relationship.childId === personId)
+    .map((relationship) => relationship.parentId)
+
+  if (parentIds.length < 2) return false
+
+  const spousePairs = new Set(
+    relationships
+      .filter((relationship) => relationship.type === 'spouse')
+      .map((relationship) =>
+        relationship.personAId < relationship.personBId
+          ? `${relationship.personAId}|${relationship.personBId}`
+          : `${relationship.personBId}|${relationship.personAId}`,
+      ),
+  )
+
+  for (let i = 0; i < parentIds.length; i += 1) {
+    for (let j = i + 1; j < parentIds.length; j += 1) {
+      const key =
+        parentIds[i] < parentIds[j]
+          ? `${parentIds[i]}|${parentIds[j]}`
+          : `${parentIds[j]}|${parentIds[i]}`
+      if (spousePairs.has(key)) return true
+    }
+  }
+
+  return false
+}
+
+function buildGenerations(people, relationships, collapsedMap) {
+  const parentRelationships = relationships.filter((relationship) => relationship.type === 'parent')
+  const spouseRelationships = relationships.filter((relationship) => relationship.type === 'spouse')
+  const allPersonIds = people.map((person) => person.id)
+
+  if (allPersonIds.length === 0) return []
+
+  // Union-Find for spouse components so spouses always share the same generation variable.
+  const parent = new Map(allPersonIds.map((idValue) => [idValue, idValue]))
+
+  function find(idValue) {
+    const currentParent = parent.get(idValue)
+    if (currentParent !== idValue) {
+      const root = find(currentParent)
+      parent.set(idValue, root)
+      return root
+    }
+    return idValue
+  }
+
+  function union(a, b) {
+    const rootA = find(a)
+    const rootB = find(b)
+    if (rootA !== rootB) {
+      parent.set(rootB, rootA)
+    }
+  }
+
+  spouseRelationships.forEach((relationship) => {
+    union(relationship.personAId, relationship.personBId)
+  })
+
+  const membersByRoot = new Map()
+  allPersonIds.forEach((idValue) => {
+    const root = find(idValue)
+    if (!membersByRoot.has(root)) membersByRoot.set(root, [])
+    membersByRoot.get(root).push(idValue)
+  })
+
+  const generationByRoot = new Map(Array.from(membersByRoot.keys()).map((root) => [root, 1]))
+  const hasRecordedParentById = new Map(allPersonIds.map((personId) => [personId, false]))
+  parentRelationships.forEach((relationship) => {
+    hasRecordedParentById.set(relationship.childId, true)
+  })
+
+  let changed = true
+  while (changed) {
+    changed = false
+
+    // Parent-first normalization (constrained): lift only root-like parent components so untouched branches stay fixed.
+    parentRelationships.forEach((relationship) => {
+      const parentRoot = find(relationship.parentId)
+      const childRoot = find(relationship.childId)
+      if (parentRoot === childRoot) return
+
+      const parentComponentMembers = membersByRoot.get(parentRoot) || [relationship.parentId]
+      const isRootLikeComponent = parentComponentMembers.every((memberId) => !hasRecordedParentById.get(memberId))
+      if (!isRootLikeComponent) return
+
+      const parentGeneration = generationByRoot.get(parentRoot) ?? 1
+      const childGeneration = generationByRoot.get(childRoot) ?? 1
+      const targetParentGeneration = Math.max(1, childGeneration - 1)
+
+      if (parentGeneration > targetParentGeneration) {
+        generationByRoot.set(parentRoot, targetParentGeneration)
+        changed = true
+      }
+    })
+
+    // Parent->child constraints at component level.
+    parentRelationships.forEach((relationship) => {
+      const parentRoot = find(relationship.parentId)
+      const childRoot = find(relationship.childId)
+      if (parentRoot === childRoot) return
+
+      const parentGeneration = generationByRoot.get(parentRoot) ?? 1
+      const childGeneration = generationByRoot.get(childRoot) ?? 1
+      const targetChildGeneration = parentGeneration + 1
+
+      if (childGeneration < targetChildGeneration) {
+        generationByRoot.set(childRoot, targetChildGeneration)
+        changed = true
+      }
+    })
+
+    // Sibling normalization: children of the same parent sit on one row.
+    const childrenByParent = new Map()
+    parentRelationships.forEach((relationship) => {
+      if (!childrenByParent.has(relationship.parentId)) childrenByParent.set(relationship.parentId, [])
+      childrenByParent.get(relationship.parentId).push(relationship.childId)
+    })
+
+    childrenByParent.forEach((childIds, parentId) => {
+      if (childIds.length < 2) return
+      const parentRoot = find(parentId)
+      const parentGeneration = generationByRoot.get(parentRoot) ?? 1
+
+      const targetSiblingGeneration = Math.max(
+        parentGeneration + 1,
+        ...childIds.map((childId) => generationByRoot.get(find(childId)) ?? parentGeneration + 1),
+      )
+
+      childIds.forEach((childId) => {
+        const childRoot = find(childId)
+        const currentGeneration = generationByRoot.get(childRoot) ?? 1
+        if (currentGeneration < targetSiblingGeneration) {
+          generationByRoot.set(childRoot, targetSiblingGeneration)
+          changed = true
+        }
+      })
+    })
+
+    // Strict sibling normalization: children with the exact same two parents must share one row.
+    const parentIdsByChild = new Map()
+    parentRelationships.forEach((relationship) => {
+      if (!parentIdsByChild.has(relationship.childId)) parentIdsByChild.set(relationship.childId, new Set())
+      parentIdsByChild.get(relationship.childId).add(relationship.parentId)
+    })
+
+    const childrenByTwoParentKey = new Map()
+    parentIdsByChild.forEach((parentIdsSet, childId) => {
+      const parentIds = [...parentIdsSet].sort()
+      if (parentIds.length !== 2) return
+      const key = `${parentIds[0]}|${parentIds[1]}`
+      if (!childrenByTwoParentKey.has(key)) {
+        childrenByTwoParentKey.set(key, { parentIds, childIds: [] })
+      }
+      childrenByTwoParentKey.get(key).childIds.push(childId)
+    })
+
+    childrenByTwoParentKey.forEach(({ parentIds, childIds }) => {
+      if (childIds.length < 2) return
+
+      const maxParentGeneration = Math.max(
+        generationByRoot.get(find(parentIds[0])) ?? 1,
+        generationByRoot.get(find(parentIds[1])) ?? 1,
+      )
+
+      const targetSiblingGeneration = Math.max(
+        maxParentGeneration + 1,
+        ...childIds.map((childId) => generationByRoot.get(find(childId)) ?? maxParentGeneration + 1),
+      )
+
+      childIds.forEach((childId) => {
+        const childRoot = find(childId)
+        const currentGeneration = generationByRoot.get(childRoot) ?? 1
+        if (currentGeneration < targetSiblingGeneration) {
+          generationByRoot.set(childRoot, targetSiblingGeneration)
+          changed = true
+        }
+      })
+    })
+  }
+
+  const generationById = new Map()
+  allPersonIds.forEach((idValue) => {
+    generationById.set(idValue, generationByRoot.get(find(idValue)) ?? 1)
+  })
+
+  const generationMap = new Map()
+  const peopleById = new Map(people.map((person) => [person.id, person]))
+  const peopleOrderIndex = new Map(people.map((person, index) => [person.id, index]))
+
+  function birthOrderValue(personId) {
+    const person = peopleById.get(personId)
+    if (!person) return Number.POSITIVE_INFINITY
+
+    if (person.dateOfBirth) {
+      const date = new Date(person.dateOfBirth)
+      if (!Number.isNaN(date.getTime())) return date.getTime()
+    }
+
+    if (person.dateOfBirthYearEstimate) {
+      const year = Number(person.dateOfBirthYearEstimate)
+      if (!Number.isNaN(year)) return new Date(year, 0, 1).getTime()
+    }
+
+    return Number.POSITIVE_INFINITY
+  }
+
+  allPersonIds.forEach((personId) => {
+    const generation = generationById.get(personId) ?? 1
+    if (!generationMap.has(generation)) {
+      generationMap.set(generation, [])
+    }
+    generationMap.get(generation).push(personId)
+  })
+
+  const generationEntries = Array.from(generationMap.entries()).sort((a, b) => a[0] - b[0])
+  const orderedGenerationIds = new Map()
+
+  generationEntries.forEach(([generation, peopleIds], index) => {
+    if (index === 0) {
+      orderedGenerationIds.set(generation, [...peopleIds])
+      return
+    }
+
+    const previousGeneration = generationEntries[index - 1][0]
+    const previousIds = orderedGenerationIds.get(previousGeneration) || []
+    const previousIndex = new Map(previousIds.map((idValue, position) => [idValue, position]))
+    const allPreviousIds = generationEntries
+      .slice(0, index)
+      .flatMap(([gen]) => orderedGenerationIds.get(gen) || [])
+    const allPreviousIndex = new Map(allPreviousIds.map((idValue, position) => [idValue, position]))
+
+    const parentIdsByChild = new Map()
+    peopleIds.forEach((personId) => {
+      const parentIds = parentRelationships
+        .filter((relationship) => relationship.childId === personId)
+        .map((relationship) => relationship.parentId)
+      parentIdsByChild.set(personId, parentIds)
+    })
+
+    const sorted = [...peopleIds].sort((personA, personB) => {
+      const parentIdsA = parentIdsByChild.get(personA) || []
+      const parentIdsB = parentIdsByChild.get(personB) || []
+      const parentsA = parentIdsA
+        .filter((parentId) => previousIndex.has(parentId))
+        .map((parentId) => previousIndex.get(parentId))
+      const parentsB = parentIdsB
+        .filter((parentId) => previousIndex.has(parentId))
+        .map((parentId) => previousIndex.get(parentId))
+
+      const fallbackParentsA =
+        parentsA.length > 0
+          ? parentsA
+          : parentIdsA.filter((parentId) => allPreviousIndex.has(parentId)).map((parentId) => allPreviousIndex.get(parentId))
+      const fallbackParentsB =
+        parentsB.length > 0
+          ? parentsB
+          : parentIdsB.filter((parentId) => allPreviousIndex.has(parentId)).map((parentId) => allPreviousIndex.get(parentId))
+
+      const anchorA =
+        fallbackParentsA.length > 0
+          ? fallbackParentsA.reduce((sum, value) => sum + value, 0) / fallbackParentsA.length
+          : Number.MAX_SAFE_INTEGER
+      const anchorB =
+        fallbackParentsB.length > 0
+          ? fallbackParentsB.reduce((sum, value) => sum + value, 0) / fallbackParentsB.length
+          : Number.MAX_SAFE_INTEGER
+
+      const familyKeyA = [...parentIdsA].sort().join('|')
+      const familyKeyB = [...parentIdsB].sort().join('|')
+
+      if (anchorA !== anchorB) return anchorA - anchorB
+      if (familyKeyA !== familyKeyB) return familyKeyA.localeCompare(familyKeyB)
+
+      const orderA = peopleOrderIndex.get(personA) ?? Number.MAX_SAFE_INTEGER
+      const orderB = peopleOrderIndex.get(personB) ?? Number.MAX_SAFE_INTEGER
+      if (orderA !== orderB) return orderA - orderB
+
+      const birthA = birthOrderValue(personA)
+      const birthB = birthOrderValue(personB)
+      if (birthA !== birthB) return birthA - birthB
+
+      return personA.localeCompare(personB)
+    })
+
+    const spouseByPerson = new Map()
+    spouseRelationships.forEach((relationship) => {
+      if (!spouseByPerson.has(relationship.personAId)) spouseByPerson.set(relationship.personAId, [])
+      if (!spouseByPerson.has(relationship.personBId)) spouseByPerson.set(relationship.personBId, [])
+      spouseByPerson.get(relationship.personAId).push(relationship.personBId)
+      spouseByPerson.get(relationship.personBId).push(relationship.personAId)
+    })
+
+    const sortedSet = new Set(sorted)
+    const familyKeyByPerson = new Map(
+      sorted.map((personId) => [personId, [...(parentIdsByChild.get(personId) || [])].sort().join('|')]),
+    )
+    const membersByFamilyKey = new Map()
+    sorted.forEach((personId) => {
+      const familyKey = familyKeyByPerson.get(personId) || ''
+      if (!membersByFamilyKey.has(familyKey)) membersByFamilyKey.set(familyKey, [])
+      membersByFamilyKey.get(familyKey).push(personId)
+    })
+
+    const oriented = [...sorted]
+    membersByFamilyKey.forEach((members, familyKey) => {
+      if (!familyKey || members.length < 2) return
+
+      const pivot = members.find((memberId) => {
+        const spouseIds = spouseByPerson.get(memberId) || []
+        return spouseIds.some((spouseId) => sortedSet.has(spouseId) && !members.includes(spouseId))
+      })
+      if (!pivot) return
+
+      const spouseIds = (spouseByPerson.get(pivot) || []).filter(
+        (spouseId) => sortedSet.has(spouseId) && !members.includes(spouseId),
+      )
+      if (spouseIds.length === 0) return
+
+      const spouseId = spouseIds[0]
+      const pivotIndex = oriented.indexOf(pivot)
+      const spouseIndex = oriented.indexOf(spouseId)
+      if (pivotIndex === -1 || spouseIndex === -1) return
+
+      const reorderedMembers =
+        pivotIndex < spouseIndex
+          ? [...members.filter((memberId) => memberId !== pivot), pivot]
+          : [pivot, ...members.filter((memberId) => memberId !== pivot)]
+
+      const memberIndices = []
+      oriented.forEach((memberId, memberIndex) => {
+        if ((familyKeyByPerson.get(memberId) || '') === familyKey) {
+          memberIndices.push(memberIndex)
+        }
+      })
+
+      memberIndices.forEach((memberIndex, position) => {
+        oriented[memberIndex] = reorderedMembers[position]
+      })
+    })
+
+    orderedGenerationIds.set(generation, oriented)
+  })
+
+  return generationEntries.map(([generation]) => ({
+    generation,
+    peopleIds: orderedGenerationIds.get(generation) || [],
+  }))
+}
+
+function groupGenerationPeople(peopleIds, relationships) {
+  const spouseRelationships = relationships.filter((relationship) => relationship.type === 'spouse')
+  const spouseByPerson = new Map()
+
+  spouseRelationships.forEach((relationship) => {
+    if (!spouseByPerson.has(relationship.personAId)) spouseByPerson.set(relationship.personAId, [])
+    if (!spouseByPerson.has(relationship.personBId)) spouseByPerson.set(relationship.personBId, [])
+    spouseByPerson.get(relationship.personAId).push(relationship.personBId)
+    spouseByPerson.get(relationship.personBId).push(relationship.personAId)
+  })
+
+  const inLevel = new Set(peopleIds)
+  const consumed = new Set()
+  const grouped = []
+
+  peopleIds.forEach((personId) => {
+    if (consumed.has(personId)) return
+    const spouseInSameLevel = (spouseByPerson.get(personId) || []).find((spouseId) => inLevel.has(spouseId) && !consumed.has(spouseId))
+
+    if (spouseInSameLevel) {
+      grouped.push([personId, spouseInSameLevel])
+      consumed.add(personId)
+      consumed.add(spouseInSameLevel)
+      return
+    }
+
+    grouped.push([personId])
+    consumed.add(personId)
+  })
+
+  return grouped
+}
+
+function getRelatedPersonIds(personId, relationships) {
+  const relatedIds = new Set()
+  relationships.forEach((relationship) => {
+    if (relationship.type === 'parent') {
+      if (relationship.parentId === personId) relatedIds.add(relationship.childId)
+      if (relationship.childId === personId) relatedIds.add(relationship.parentId)
+    }
+    if (relationship.type === 'spouse') {
+      if (relationship.personAId === personId) relatedIds.add(relationship.personBId)
+      if (relationship.personBId === personId) relatedIds.add(relationship.personAId)
+    }
+  })
+  return Array.from(relatedIds)
+}
+
+function App() {
+  const initialAppState = loadInitialAppState()
+  const [currentUser, setCurrentUser] = useState(null)
+  const [authToken, setAuthToken] = useState(initialAppState.authToken)
+  const [authLoading, setAuthLoading] = useState(Boolean(initialAppState.authToken))
+  const [authMode, setAuthMode] = useState('login')
+  const [authForm, setAuthForm] = useState({ username: '', password: '', fullName: '' })
+  const googleButtonRef = useRef(null)
+  const [showTreeChooser, setShowTreeChooser] = useState(false)
+  const [familyTrees, setFamilyTrees] = useState([])
+  const [activeTreeId, setActiveTreeId] = useState('')
+  const [showCreateTreeForm, setShowCreateTreeForm] = useState(false)
+  const [treeForm, setTreeForm] = useState({
+    name: 'My Family Tree',
+    surnameRoot: '',
+    timezone: DEFAULT_TIMEZONE,
+  })
+
+  const familyTree = useMemo(
+    () => familyTrees.find((tree) => tree.id === activeTreeId) || null,
+    [familyTrees, activeTreeId],
+  )
+
+  const [people, setPeople] = useState(seedPeople)
+  const [relationships, setRelationships] = useState(seedRelationships)
+  const [invitations, setInvitations] = useState(seedInvitations)
+  const [photos, setPhotos] = useState(seedPhotos)
+  const [clanNames, setClanNames] = useState(seedClanNames)
+  const [lifeEvents, setLifeEvents] = useState(seedLifeEvents)
+  const [treeLinkRequests, setTreeLinkRequests] = useState([])
+  const [auditLog, setAuditLog] = useState([])
+  const [notificationPreferences, setNotificationPreferences] = useState({
+    remindersWindowDays: 7,
+    sendTime: '08:00',
+    showAgeOnBirthday: true,
+    channels: ['email', 'in_app'],
+  })
+  const [notificationLog, setNotificationLog] = useState([])
+
+  const [activeTab, setActiveTab] = useState('tree')
+  const [selectedPersonId, setSelectedPersonId] = useState('')
+  const [treeZoom, setTreeZoom] = useState(1)
+  const [collapsed, setCollapsed] = useState({})
+  const [hiddenCards, setHiddenCards] = useState({})
+  const [historyStack, setHistoryStack] = useState([])
+  const [search, setSearch] = useState('')
+  const [feedback, setFeedback] = useState('')
+  const [showAddPersonModal, setShowAddPersonModal] = useState(false)
+  const [showPartnerModal, setShowPartnerModal] = useState(false)
+  const [showEditPersonModal, setShowEditPersonModal] = useState(false)
+  const [showQuickAddModal, setShowQuickAddModal] = useState(false)
+  const [deleteCandidateId, setDeleteCandidateId] = useState('')
+  const treeCanvasRef = useRef(null)
+  const [connectorLines, setConnectorLines] = useState([])
+  const [connectorSize, setConnectorSize] = useState({ width: 0, height: 0 })
+
+  const [personForm, setPersonForm] = useState({
+    firstName: '',
+    surname: '',
+    middleNames: '',
+    maidenSurname: '',
+    gender: '',
+    dateOfBirth: '',
+    dateOfBirthYearEstimate: '',
+    deceased: false,
+    dateOfDeath: '',
+    email: '',
+    phone: '',
+    address: '',
+    notes: '',
+    oralHistoryNotes: '',
+    parentOneId: '',
+    parentTwoId: '',
+    partnerStatus: 'none',
+    spouseId: '',
+    relationType: 'biological',
+  })
+  const [partnerForm, setPartnerForm] = useState({
+    partnerOneId: '',
+    partnerTwoId: '',
+    relationshipMode: 'married',
+  })
+  const [editPersonForm, setEditPersonForm] = useState(null)
+  const [quickAddForm, setQuickAddForm] = useState({
+    targetPersonId: '',
+    relationType: 'child',
+    siblingRelationType: 'biological',
+    childParentRelationType: 'biological',
+    childIncludeSecondParent: false,
+    spouseStatus: 'partner',
+    spouseLinkSharedChildren: false,
+    spouseSharedChildIds: [],
+    spouseChildRelationType: 'biological',
+    childMotherId: '',
+    childFatherId: '',
+    firstName: '',
+    surname: '',
+    maidenSurname: '',
+    gender: '',
+    dateOfBirth: '',
+    dateOfBirthYearEstimate: '',
+    deceased: false,
+    dateOfDeath: '',
+    phone: '',
+    email: '',
+    notes: '',
+  })
+
+  const [inviteForm, setInviteForm] = useState({ personId: '', email: '' })
+  const [eventForm, setEventForm] = useState({
+    personId: '',
+    eventType: 'new_business',
+    title: '',
+    description: '',
+    eventDate: '',
+    visibilityLevel: 'whole_tree',
+    attachmentUrl: '',
+  })
+  const [clanForm, setClanForm] = useState({
+    surname: familyTree?.surnameRoot || '',
+    clanName: '',
+    language: 'isiXhosa',
+    description: '',
+    originStory: '',
+    notes: '',
+  })
+  const [photoForm, setPhotoForm] = useState({ personId: '', sourceUrl: '' })
+  const [treeLinkForm, setTreeLinkForm] = useState({ personId: '', linkedTreeName: '', requestType: 'marriage' })
+
+  const activeUser = currentUser || CURRENT_USER
+
+  const handleGoogleCredentialResponse = useCallback(
+    async (response) => {
+      const credential = response?.credential
+      if (!credential) {
+        setFeedback('Google authentication failed.')
+        return
+      }
+      const result = await googleSignIn(credential)
+      if (result.error) {
+        setFeedback(result.error)
+        return
+      }
+      apiSetAuthToken(result.token)
+      setAuthToken(result.token)
+      setCurrentUser(result.user)
+      setShowTreeChooser(true)
+      restoreUserState(result.data || {})
+      setFeedback(`Signed in with Google as ${result.user.fullName}.`)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    if (!GOOGLE_CLIENT_ID || typeof window === 'undefined') return
+    if (currentUser || authLoading) return
+
+    let cancelled = false
+    const renderGoogleButton = () => {
+      if (cancelled) return false
+      if (!window.google?.accounts?.id || !googleButtonRef.current) return false
+
+      googleButtonRef.current.innerHTML = ''
+      window.google.accounts.id.initialize({
+        client_id: GOOGLE_CLIENT_ID,
+        callback: handleGoogleCredentialResponse,
+        ux_mode: 'popup',
+      })
+      window.google.accounts.id.renderButton(googleButtonRef.current, {
+        theme: 'outline',
+        size: 'large',
+        width: '100%',
+      })
+      return true
+    }
+
+    if (renderGoogleButton()) {
+      return () => {
+        cancelled = true
+      }
+    }
+
+    const check = setInterval(() => {
+      if (renderGoogleButton()) {
+        clearInterval(check)
+      }
+    }, 200)
+
+    return () => {
+      cancelled = true
+      clearInterval(check)
+    }
+  }, [handleGoogleCredentialResponse, currentUser, authLoading])
+
+  useEffect(() => {
+    if (!authToken) {
+      setAuthLoading(false)
+      return
+    }
+
+    let active = true
+    async function restoreSession() {
+      const result = await apiGetUserData()
+      if (!active) return
+      if (result.error) {
+        apiClearAuthToken()
+        setAuthToken('')
+        setCurrentUser(null)
+        setAuthLoading(false)
+        setFeedback('Session expired. Please sign in again.')
+        return
+      }
+      setCurrentUser(result.user)
+      setShowTreeChooser(true)
+      restoreUserState(result.data || {})
+      setAuthLoading(false)
+    }
+
+    restoreSession()
+    return () => {
+      active = false
+    }
+  }, [authToken])
+
+  useEffect(() => {
+    if (!currentUser) return
+    apiSaveUserData({
+      familyTrees,
+      activeTreeId,
+      people,
+      relationships,
+      invitations,
+      photos,
+      clanNames,
+      lifeEvents,
+      treeLinkRequests,
+      auditLog,
+      notificationPreferences,
+      notificationLog,
+      hiddenCards,
+      selectedPersonId,
+    })
+  }, [currentUser, familyTrees, activeTreeId, people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId])
+
+  function restoreUserState(data) {
+    setFamilyTrees(data.familyTrees || [])
+    setActiveTreeId(data.activeTreeId || '')
+    setPeople(data.people || seedPeople)
+    setRelationships(data.relationships || seedRelationships)
+    setInvitations(data.invitations || seedInvitations)
+    setPhotos(data.photos || seedPhotos)
+    setClanNames(data.clanNames || seedClanNames)
+    setLifeEvents(data.lifeEvents || seedLifeEvents)
+    setTreeLinkRequests(data.treeLinkRequests || [])
+    setAuditLog(data.auditLog || [])
+    setNotificationPreferences(
+      data.notificationPreferences || {
+        remindersWindowDays: 7,
+        sendTime: '08:00',
+        showAgeOnBirthday: true,
+        channels: ['email', 'in_app'],
+      },
+    )
+    setNotificationLog(data.notificationLog || [])
+    setHiddenCards(data.hiddenCards || {})
+    setSelectedPersonId(data.selectedPersonId || '')
+    if (data.activeTreeId) {
+      setShowCreateTreeForm(false)
+    }
+  }
+
+  async function signIn(username, password) {
+    const result = await apiLogin(username, password)
+    if (result.error) {
+      setFeedback(result.error)
+      return false
+    }
+    apiSetAuthToken(result.token)
+    setAuthToken(result.token)
+    setCurrentUser(result.user)
+    setShowTreeChooser(true)
+    restoreUserState(result.data || {})
+    setFeedback(`Welcome back, ${result.user.fullName}.`)
+    return true
+  }
+
+  async function registerAccount(username, password, fullName) {
+    const result = await apiRegister(username, password, fullName)
+    if (result.error) {
+      setFeedback(result.error)
+      return false
+    }
+    apiSetAuthToken(result.token)
+    setAuthToken(result.token)
+    setCurrentUser(result.user)
+    setShowTreeChooser(true)
+    restoreUserState(result.data || {})
+    setFeedback(`Account created. Logged in as ${result.user.fullName}.`)
+    return true
+  }
+
+  function signOut() {
+    setCurrentUser(null)
+    setShowTreeChooser(false)
+    apiClearAuthToken()
+    setAuthToken('')
+    setAuthForm({ username: '', password: '', fullName: '' })
+    const cleared = resetAppState()
+    setFamilyTrees(cleared.familyTrees)
+    setActiveTreeId(cleared.activeTreeId)
+    setPeople(cleared.people)
+    setRelationships(cleared.relationships)
+    setInvitations(cleared.invitations)
+    setPhotos(cleared.photos)
+    setClanNames(cleared.clanNames)
+    setLifeEvents(cleared.lifeEvents)
+    setTreeLinkRequests(cleared.treeLinkRequests)
+    setAuditLog(cleared.auditLog)
+    setNotificationPreferences(cleared.notificationPreferences)
+    setNotificationLog(cleared.notificationLog)
+    setHiddenCards(cleared.hiddenCards)
+    setSelectedPersonId(cleared.selectedPersonId)
+    setShowCreateTreeForm(false)
+    setFeedback('Logged out successfully.')
+  }
+
+  function createFamilyTree(event) {
+    event.preventDefault()
+    if (!treeForm.name.trim()) {
+      setFeedback('Family tree name is required.')
+      return
+    }
+    const newTree = {
+      id: id('tree'),
+      name: treeForm.name.trim(),
+      surnameRoot: treeForm.surnameRoot.trim(),
+      createdBy: activeUser.id,
+      timezone: treeForm.timezone || DEFAULT_TIMEZONE,
+    }
+    setFamilyTrees((current) => [...current, newTree])
+    setActiveTreeId(newTree.id)
+    setShowTreeChooser(false)
+    setShowCreateTreeForm(false)
+    setTreeForm({ name: 'My Family Tree', surnameRoot: '', timezone: DEFAULT_TIMEZONE })
+    setFeedback(`Created family tree "${newTree.name}".`)
+  }
+
+  function selectFamilyTree(treeId) {
+    const selected = familyTrees.find((tree) => tree.id === treeId)
+    if (!selected) return
+    setActiveTreeId(treeId)
+    setShowTreeChooser(false)
+    setFeedback(`Selected family tree "${selected.name}".`)
+  }
+
+  const peopleById = useMemo(() => Object.fromEntries(people.map((p) => [p.id, p])), [people])
+
+  const filteredPeople = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    if (!q) return people
+    return people.filter((person) => {
+      const clan = clanNames.find((c) => c.id === person.clanNameRef)
+      return (
+        fullName(person).toLowerCase().includes(q) ||
+        person.surname.toLowerCase().includes(q) ||
+        (person.email || '').toLowerCase().includes(q) ||
+        (clan?.clanName || '').toLowerCase().includes(q)
+      )
+    })
+  }, [search, people, clanNames])
+
+  const visibleSet = useMemo(() => new Set(filteredPeople.map((p) => p.id)), [filteredPeople])
+
+  const lineageLevels = useMemo(
+    () => {
+      const childrenByParent = new Map()
+      relationships
+        .filter((relationship) => relationship.type === 'parent')
+        .forEach((relationship) => {
+          if (!childrenByParent.has(relationship.parentId)) childrenByParent.set(relationship.parentId, [])
+          childrenByParent.get(relationship.parentId).push(relationship.childId)
+        })
+
+      const collapsedDescendants = new Set()
+      const queue = Object.entries(collapsed)
+        .filter(([, isCollapsed]) => Boolean(isCollapsed))
+        .map(([personId]) => personId)
+
+      while (queue.length > 0) {
+        const parentId = queue.shift()
+        const childIds = childrenByParent.get(parentId) || []
+        childIds.forEach((childId) => {
+          if (collapsedDescendants.has(childId)) return
+          collapsedDescendants.add(childId)
+          queue.push(childId)
+        })
+      }
+
+      return buildGenerations(people, relationships, collapsed)
+        .map((level) => ({
+          ...level,
+          peopleIds: level.peopleIds.filter(
+            (idValue) =>
+              visibleSet.has(idValue) &&
+              !hiddenCards[idValue] &&
+              !collapsedDescendants.has(idValue),
+          ),
+        }))
+        .filter((level) => level.peopleIds.length > 0)
+    },
+    [people, relationships, collapsed, visibleSet, hiddenCards],
+  )
+
+  const selectedPerson = peopleById[selectedPersonId]
+  const deleteCandidate = peopleById[deleteCandidateId] || null
+  const quickAddLinkedChildren = useMemo(() => {
+    const linkedPersonId = quickAddForm.targetPersonId
+    if (!linkedPersonId) return []
+
+    const childIds = Array.from(
+      new Set(
+        relationships
+          .filter((relationship) => relationship.type === 'parent' && relationship.parentId === linkedPersonId)
+          .map((relationship) => relationship.childId),
+      ),
+    )
+
+    return childIds
+      .map((childId) => peopleById[childId])
+      .filter(Boolean)
+      .sort((a, b) => fullName(a).localeCompare(fullName(b)))
+  }, [quickAddForm.targetPersonId, relationships, peopleById])
+  const selectedSummary = useMemo(
+    () => relationshipSummary(selectedPersonId, relationships, peopleById),
+    [selectedPersonId, relationships, peopleById],
+  )
+
+  const clanBySurname = useMemo(() => {
+    const grouped = {}
+    clanNames
+      .filter((item) => item.approvalStatus === 'approved')
+      .forEach((entry) => {
+        if (!grouped[entry.surname]) grouped[entry.surname] = []
+        grouped[entry.surname].push(entry)
+      })
+    return grouped
+  }, [clanNames])
+
+  const birthdayReminders = useMemo(() => {
+    const windowDays = notificationPreferences.remindersWindowDays ?? 7
+    return people
+      .map((person) => ({ person, birthday: nextBirthday(person) }))
+      .filter((row) => row.birthday && row.birthday.inDays >= 0 && row.birthday.inDays <= windowDays)
+      .sort((a, b) => a.birthday.inDays - b.birthday.inDays)
+  }, [people, notificationPreferences])
+
+  const dashboardStats = {
+    totalPeople: people.length,
+    living: people.filter((p) => !p.deceased).length,
+    deceased: people.filter((p) => p.deceased).length,
+    invites: invitations.filter((item) => item.status === 'pending').length,
+  }
+
+  const hiddenCount = useMemo(
+    () => Object.values(hiddenCards).filter(Boolean).length,
+    [hiddenCards],
+  )
+
+  function cloneState(value) {
+    return JSON.parse(JSON.stringify(value))
+  }
+
+  function captureSnapshot() {
+    const snapshot = {
+      people: cloneState(people),
+      relationships: cloneState(relationships),
+      invitations: cloneState(invitations),
+      photos: cloneState(photos),
+      clanNames: cloneState(clanNames),
+      lifeEvents: cloneState(lifeEvents),
+      treeLinkRequests: cloneState(treeLinkRequests),
+      auditLog: cloneState(auditLog),
+      notificationLog: cloneState(notificationLog),
+      hiddenCards: cloneState(hiddenCards),
+      selectedPersonId,
+    }
+    setHistoryStack((current) => [...current.slice(-19), snapshot])
+  }
+
+  function restoreSnapshot(snapshot) {
+    setPeople(snapshot.people)
+    setRelationships(snapshot.relationships)
+    setInvitations(snapshot.invitations)
+    setPhotos(snapshot.photos)
+    setClanNames(snapshot.clanNames)
+    setLifeEvents(snapshot.lifeEvents)
+    setTreeLinkRequests(snapshot.treeLinkRequests)
+    setAuditLog(snapshot.auditLog)
+    setNotificationLog(snapshot.notificationLog)
+    setHiddenCards(snapshot.hiddenCards)
+    setSelectedPersonId(snapshot.selectedPersonId)
+  }
+
+  function undoLastChange() {
+    setHistoryStack((current) => {
+      if (current.length === 0) return current
+      const snapshot = current[current.length - 1]
+      restoreSnapshot(snapshot)
+      setFeedback('Undid the last change.')
+      return current.slice(0, -1)
+    })
+  }
+
+  useEffect(() => {
+    function getRelativeRect(element, ancestor) {
+      let left = 0
+      let top = 0
+      let current = element
+      while (current && current !== ancestor) {
+        left += current.offsetLeft
+        top += current.offsetTop
+        current = current.offsetParent
+      }
+      return { left, top, width: element.offsetWidth, height: element.offsetHeight }
+    }
+
+    function updateConnectorLines() {
+      const canvas = treeCanvasRef.current
+      if (!canvas) return
+
+      const nodeElements = Array.from(canvas.querySelectorAll('[data-person-id]'))
+      const nodeById = Object.fromEntries(
+        nodeElements.map((element) => [element.getAttribute('data-person-id'), element]),
+      )
+
+      const renderedIds = new Set(lineageLevels.flatMap((level) => level.peopleIds))
+      const parentRelationships = relationships.filter((relationship) => relationship.type === 'parent')
+      const spouseRelationships = relationships.filter((relationship) => relationship.type === 'spouse')
+
+      const renderedParentRelationships = parentRelationships
+        .filter((relationship) => renderedIds.has(relationship.parentId) && renderedIds.has(relationship.childId))
+        .map((relationship) => {
+          const parentNode = nodeById[relationship.parentId]
+          const childNode = nodeById[relationship.childId]
+          if (!parentNode || !childNode) return null
+
+          const parentRect = getRelativeRect(parentNode, canvas)
+          const childRect = getRelativeRect(childNode, canvas)
+          return {
+            relationship,
+            parentCenterX: parentRect.left + parentRect.width / 2,
+            parentBottomY: parentRect.top + parentRect.height,
+            childX: childRect.left + childRect.width / 2,
+            childY: childRect.top,
+          }
+        })
+        .filter(Boolean)
+
+      const renderedSpouseRelationships = spouseRelationships
+        .filter((relationship) => renderedIds.has(relationship.personAId) && renderedIds.has(relationship.personBId))
+        .map((relationship) => {
+          const personANode = nodeById[relationship.personAId]
+          const personBNode = nodeById[relationship.personBId]
+          if (!personANode || !personBNode) return null
+
+          const personARect = getRelativeRect(personANode, canvas)
+          const personBRect = getRelativeRect(personBNode, canvas)
+          const personACenterX = personARect.left + personARect.width / 2
+          const personBCenterX = personBRect.left + personBRect.width / 2
+          const personABottomY = personARect.top + personARect.height
+          const personBBottomY = personBRect.top + personBRect.height
+          const coupleLineY = Math.max(personABottomY, personBBottomY) + 10
+
+          return {
+            relationship,
+            startX: personACenterX,
+            startY: personABottomY,
+            endX: personBCenterX,
+            endY: personBBottomY,
+            lineY: coupleLineY,
+            midX: (personACenterX + personBCenterX) / 2,
+          }
+        })
+        .filter(Boolean)
+
+      const spouseKey = (personAId, personBId) =>
+        personAId < personBId ? `${personAId}|${personBId}` : `${personBId}|${personAId}`
+
+      const spousePairs = new Set(
+        renderedSpouseRelationships.map((entry) => spouseKey(entry.relationship.personAId, entry.relationship.personBId)),
+      )
+      const spouseEntryByPair = new Map(
+        renderedSpouseRelationships.map((entry) => [spouseKey(entry.relationship.personAId, entry.relationship.personBId), entry]),
+      )
+
+      const parentByChild = new Map()
+      renderedParentRelationships.forEach((entry) => {
+        const childId = entry.relationship.childId
+        if (!parentByChild.has(childId)) parentByChild.set(childId, [])
+        parentByChild.get(childId).push(entry)
+      })
+
+      const consumedParentRelationshipIds = new Set()
+      const coupleChildrenByPair = new Map()
+
+      parentByChild.forEach((entries, childId) => {
+        let couplePair = null
+        for (let i = 0; i < entries.length; i += 1) {
+          for (let j = i + 1; j < entries.length; j += 1) {
+            const first = entries[i]
+            const second = entries[j]
+            if (spousePairs.has(spouseKey(first.relationship.parentId, second.relationship.parentId))) {
+              couplePair = [first, second]
+              break
+            }
+          }
+          if (couplePair) break
+        }
+
+        if (!couplePair) return
+
+        const [firstParent, secondParent] = couplePair
+        const childX = firstParent.childX
+        const childY = firstParent.childY
+        const pairKey = spouseKey(firstParent.relationship.parentId, secondParent.relationship.parentId)
+        const spouseEntry = spouseEntryByPair.get(pairKey)
+        if (!spouseEntry) return
+
+        if (!coupleChildrenByPair.has(pairKey)) {
+          coupleChildrenByPair.set(pairKey, {
+            spouseEntry,
+            children: [],
+          })
+        }
+
+        coupleChildrenByPair.get(pairKey).children.push({
+          childId,
+          childX,
+          childY,
+        })
+
+        consumedParentRelationshipIds.add(firstParent.relationship.id)
+        consumedParentRelationshipIds.add(secondParent.relationship.id)
+      })
+
+      const coupleGroups = Array.from(coupleChildrenByPair.values())
+      const coupleLaneOffset = new Map()
+      const groupedByBand = new Map()
+      coupleGroups.forEach((group) => {
+        const minChildY = Math.min(...group.children.map((child) => child.childY))
+        const band = Math.round(minChildY / 80)
+        if (!groupedByBand.has(band)) groupedByBand.set(band, [])
+        groupedByBand.get(band).push(group)
+      })
+
+      groupedByBand.forEach((groups) => {
+        groups
+          .sort((a, b) => a.spouseEntry.midX - b.spouseEntry.midX)
+          .forEach((group, index) => {
+            coupleLaneOffset.set(group, ((index % 3) - 1) * 6)
+          })
+      })
+
+      const coupledParentLines = coupleGroups.flatMap((group, groupIndex) => {
+        const uniqueChildren = [...new Map(group.children.map((child) => [child.childId, child])).values()].sort(
+          (a, b) => a.childX - b.childX,
+        )
+        if (uniqueChildren.length === 0) return []
+
+        const minChildY = Math.min(...uniqueChildren.map((child) => child.childY))
+        const laneOffset = coupleLaneOffset.get(group) || 0
+        const siblingBarY = Math.max(group.spouseEntry.lineY + 16, minChildY - 18) + laneOffset
+        const firstChildX = uniqueChildren[0].childX
+        const lastChildX = uniqueChildren[uniqueChildren.length - 1].childX
+        const barStartX = Math.min(firstChildX, group.spouseEntry.midX)
+        const barEndX = Math.max(lastChildX, group.spouseEntry.midX)
+
+        const lines = [
+          {
+            id: `rel-parent-couple-trunk-${groupIndex}`,
+            kind: 'parent',
+            d: `M ${group.spouseEntry.midX} ${group.spouseEntry.lineY} L ${group.spouseEntry.midX} ${siblingBarY}`,
+          },
+        ]
+
+        if (uniqueChildren.length > 1) {
+          lines.push({
+            id: `rel-parent-couple-bar-${groupIndex}`,
+            kind: 'parent',
+            d: `M ${barStartX} ${siblingBarY} L ${barEndX} ${siblingBarY}`,
+          })
+        } else {
+          const singleChildX = uniqueChildren[0].childX
+          if (Math.abs(singleChildX - group.spouseEntry.midX) > 0.5) {
+            lines.push({
+              id: `rel-parent-couple-single-bar-${groupIndex}`,
+              kind: 'parent',
+              d: `M ${group.spouseEntry.midX} ${siblingBarY} L ${singleChildX} ${siblingBarY}`,
+            })
+          }
+        }
+
+        uniqueChildren.forEach((child) => {
+          lines.push({
+            id: `rel-parent-couple-child-${groupIndex}-${child.childId}`,
+            kind: 'parent',
+            d: `M ${child.childX} ${siblingBarY} L ${child.childX} ${child.childY}`,
+          })
+        })
+
+        return lines
+      })
+
+      const singleParentLines = renderedParentRelationships
+        .filter((entry) => !consumedParentRelationshipIds.has(entry.relationship.id))
+        .map((entry) => {
+          const midY = entry.parentBottomY + Math.max(18, (entry.childY - entry.parentBottomY) * 0.35)
+          return {
+            id: entry.relationship.id,
+            kind: 'parent',
+            d: `M ${entry.parentCenterX} ${entry.parentBottomY} L ${entry.parentCenterX} ${midY} L ${entry.childX} ${midY} L ${entry.childX} ${entry.childY}`,
+          }
+        })
+
+      const parentLines = [...coupledParentLines, ...singleParentLines]
+      const validParentLines = parentLines.filter((line) => {
+        const values = line?.d?.match(/-?\d+(?:\.\d+)?/g) || []
+        return values.length > 0 && values.every((value) => Number.isFinite(Number(value)))
+      })
+
+      const fallbackParentLines = renderedParentRelationships.map((entry) => {
+        const midY = entry.parentBottomY + (entry.childY - entry.parentBottomY) / 2
+        return {
+          id: `fallback-${entry.relationship.id}`,
+          kind: 'parent',
+          d: `M ${entry.parentCenterX} ${entry.parentBottomY} L ${entry.parentCenterX} ${midY} L ${entry.childX} ${midY} L ${entry.childX} ${entry.childY}`,
+        }
+      })
+
+      const spouseLines = renderedSpouseRelationships.map((entry) => ({
+        id: `${entry.relationship.id}-spouse`,
+        kind: 'spouse',
+        d: `M ${entry.startX} ${entry.startY} L ${entry.startX} ${entry.lineY} L ${entry.endX} ${entry.lineY} L ${entry.endX} ${entry.endY}`,
+      }))
+
+      const lines = [...(validParentLines.length > 0 ? validParentLines : fallbackParentLines), ...spouseLines]
+
+      setConnectorLines(lines)
+      setConnectorSize({
+        width: Math.max(canvas.scrollWidth, canvas.clientWidth),
+        height: Math.max(canvas.scrollHeight, canvas.clientHeight),
+      })
+    }
+
+    const animationFrameIds = []
+    const scheduleConnectorUpdate = () => {
+      const primaryFrameId = requestAnimationFrame(() => {
+        updateConnectorLines()
+        const secondaryFrameId = requestAnimationFrame(updateConnectorLines)
+        animationFrameIds.push(secondaryFrameId)
+      })
+      animationFrameIds.push(primaryFrameId)
+    }
+
+    scheduleConnectorUpdate()
+    const canvas = treeCanvasRef.current
+    const resizeObserver = canvas && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleConnectorUpdate) : null
+    resizeObserver?.observe(canvas)
+    window.addEventListener('resize', scheduleConnectorUpdate)
+    return () => {
+      animationFrameIds.forEach((frameId) => cancelAnimationFrame(frameId))
+      resizeObserver?.disconnect()
+      window.removeEventListener('resize', scheduleConnectorUpdate)
+    }
+  }, [lineageLevels, relationships, treeZoom])
+
+  function logAction(action, details) {
+    setAuditLog((current) => [
+      ...current,
+      {
+        id: id('audit'),
+        action,
+        details,
+        actorUserId: activeUser.id,
+        actorName: activeUser.fullName,
+        occurredAt: new Date().toISOString(),
+      },
+    ])
+  }
+
+  function selectPerson(personId) {
+    setSelectedPersonId(personId)
+    const relatedIds = getRelatedPersonIds(personId, relationships)
+    setHiddenCards((current) => {
+      const next = { ...current }
+      let changed = false
+      relatedIds.forEach((idValue) => {
+        if (next[idValue]) {
+          next[idValue] = false
+          changed = true
+        }
+      })
+      return changed ? next : current
+    })
+  }
+
+  function hideCard(personId) {
+    captureSnapshot()
+    setHiddenCards((current) => ({ ...current, [personId]: true }))
+    setFeedback('Card hidden. Click a related user to show it again.')
+  }
+
+  function requestDeletePerson(personId) {
+    if (!peopleById[personId]) return
+    setDeleteCandidateId(personId)
+  }
+
+  function deletePerson(personId) {
+    const person = peopleById[personId]
+    if (!person) return
+
+    captureSnapshot()
+    setPeople((current) =>
+      current
+        .filter((item) => item.id !== personId)
+        .map((item) => ({
+          ...item,
+          parentOneId: item.parentOneId === personId ? '' : item.parentOneId,
+          parentTwoId: item.parentTwoId === personId ? '' : item.parentTwoId,
+          spouseId: item.spouseId === personId ? '' : item.spouseId,
+        })),
+    )
+    setRelationships((current) =>
+      current.filter(
+        (relationship) =>
+          relationship.parentId !== personId &&
+          relationship.childId !== personId &&
+          relationship.personAId !== personId &&
+          relationship.personBId !== personId,
+      ),
+    )
+    setHiddenCards((current) => {
+      if (!current[personId]) return current
+      const next = { ...current }
+      delete next[personId]
+      return next
+    })
+    setSelectedPersonId((current) => (current === personId ? '' : current))
+    setEditPersonForm((current) => (current?.id === personId ? null : current))
+    setShowEditPersonModal((current) => (editPersonForm?.id === personId ? false : current))
+    setDeleteCandidateId('')
+    logAction('person_removed', personId)
+    setFeedback(`Deleted ${fullName(person)}.`)
+  }
+
+  function revealPerson(personId) {
+    setHiddenCards((current) => ({ ...current, [personId]: false }))
+    selectPerson(personId)
+  }
+
+  function showAllHiddenCards() {
+    if (hiddenCount === 0) return
+    captureSnapshot()
+    setHiddenCards({})
+    setFeedback('All hidden cards are visible again.')
+  }
+
+  function resetPersonForm() {
+    setPersonForm({
+      firstName: '',
+      surname: '',
+      middleNames: '',
+      maidenSurname: '',
+      gender: '',
+      dateOfBirth: '',
+      dateOfBirthYearEstimate: '',
+      deceased: false,
+      dateOfDeath: '',
+      email: '',
+      phone: '',
+      address: '',
+      notes: '',
+      oralHistoryNotes: '',
+      parentOneId: '',
+      parentTwoId: '',
+      partnerStatus: 'none',
+      spouseId: '',
+      relationType: 'biological',
+    })
+  }
+
+  function openQuickAddModal(targetPersonId, relationType = 'child') {
+    const targetPerson = peopleById[targetPersonId]
+    const targetGender = (targetPerson?.gender || '').toLowerCase()
+    setQuickAddForm({
+      targetPersonId,
+      relationType,
+      siblingRelationType: 'biological',
+      childParentRelationType: 'biological',
+      childIncludeSecondParent: false,
+      spouseStatus: 'partner',
+      spouseLinkSharedChildren: false,
+      spouseSharedChildIds: [],
+      spouseChildRelationType: 'biological',
+      childMotherId: relationType === 'child' && targetGender === 'female' ? targetPersonId : '',
+      childFatherId: relationType === 'child' && targetGender === 'male' ? targetPersonId : '',
+      firstName: '',
+      surname: '',
+      maidenSurname: '',
+      gender: '',
+      dateOfBirth: '',
+      dateOfBirthYearEstimate: '',
+      deceased: false,
+      dateOfDeath: '',
+      phone: '',
+      email: '',
+      notes: '',
+    })
+    setShowQuickAddModal(true)
+  }
+
+  function submitQuickAdd(event) {
+    event.preventDefault()
+    if (!quickAddForm.targetPersonId || !peopleById[quickAddForm.targetPersonId]) {
+      setFeedback('Select a valid target person for quick add.')
+      return
+    }
+    if (!quickAddForm.firstName.trim() || !quickAddForm.surname.trim()) {
+      setFeedback('First name and surname are required.')
+      return
+    }
+    if (!quickAddForm.gender) {
+      setFeedback('Gender is required.')
+      return
+    }
+
+    const personId = id('person')
+    const newPerson = {
+      id: personId,
+      firstName: quickAddForm.firstName.trim(),
+      middleNames: '',
+      surname: quickAddForm.surname.trim(),
+      maidenSurname: quickAddForm.maidenSurname.trim(),
+      gender: quickAddForm.gender,
+      dateOfBirth: quickAddForm.dateOfBirth,
+      dateOfBirthYearEstimate: quickAddForm.dateOfBirthYearEstimate,
+      deceased: quickAddForm.deceased,
+      dateOfDeath: quickAddForm.deceased ? quickAddForm.dateOfDeath : '',
+      burialNotes: '',
+      email: quickAddForm.email.trim(),
+      phone: quickAddForm.phone.trim(),
+      address: '',
+      notes: quickAddForm.notes.trim(),
+      oralHistoryNotes: '',
+      clanNameRef: '',
+      motherRef: '',
+      fatherRef: '',
+      spouseRefs: [],
+      childrenRefs: [],
+      profilePhotoId: '',
+      visibility: 'whole_tree',
+      createdBy: activeUser.id,
+    }
+
+    const relationshipsToAdd = []
+
+    if (quickAddForm.relationType === 'parent') {
+      relationshipsToAdd.push({
+        id: id('rel-parent'),
+        type: 'parent',
+        parentId: personId,
+        childId: quickAddForm.targetPersonId,
+        mode: quickAddForm.parentRelationshipType,
+      })
+      if (quickAddForm.parentIncludeSecondParent && quickAddForm.parentSecondParentId) {
+        relationshipsToAdd.push({
+          id: id('rel-parent'),
+          type: 'parent',
+          parentId: quickAddForm.parentSecondParentId,
+          childId: quickAddForm.targetPersonId,
+          mode: quickAddForm.parentRelationshipType,
+        })
+      }
+    }
+
+    if (quickAddForm.relationType === 'child') {
+      const targetGender = (peopleById[quickAddForm.targetPersonId]?.gender || '').toLowerCase()
+      const parentIds = [quickAddForm.targetPersonId]
+
+      // Only include a second parent when the user explicitly enabled and selected one.
+      if (targetGender === 'female' && quickAddForm.childIncludeSecondParent && quickAddForm.childFatherId) {
+        parentIds.push(quickAddForm.childFatherId)
+      }
+      if (targetGender === 'male' && quickAddForm.childIncludeSecondParent && quickAddForm.childMotherId) {
+        parentIds.push(quickAddForm.childMotherId)
+      }
+
+      if (!['female', 'male'].includes(targetGender)) {
+        if (quickAddForm.childMotherId) parentIds.push(quickAddForm.childMotherId)
+        if (quickAddForm.childFatherId) parentIds.push(quickAddForm.childFatherId)
+      }
+
+      const resolvedParentIds = Array.from(new Set(parentIds.filter((idValue) => Boolean(idValue))))
+      resolvedParentIds.forEach((parentId) => {
+        relationshipsToAdd.push({
+          id: id('rel-parent'),
+          type: 'parent',
+          parentId,
+          childId: personId,
+          mode: quickAddForm.childParentRelationType,
+        })
+      })
+    }
+
+    if (quickAddForm.relationType === 'sibling') {
+      const parentIds = Array.from(
+        new Set(
+          relationships
+            .filter((relationship) => relationship.type === 'parent' && relationship.childId === quickAddForm.targetPersonId)
+            .map((relationship) => relationship.parentId),
+        ),
+      )
+
+      if (parentIds.length === 0) {
+        setFeedback('Cannot add sibling shortcut because the selected person has no recorded parent yet.')
+        return
+      }
+
+      parentIds.forEach((parentId) => {
+        relationshipsToAdd.push({
+          id: id('rel-parent'),
+          type: 'parent',
+          parentId,
+          childId: personId,
+          mode: quickAddForm.siblingRelationType,
+        })
+      })
+    }
+
+    if (quickAddForm.relationType === 'spouse') {
+      relationshipsToAdd.push({
+        id: id('rel-spouse'),
+        type: 'spouse',
+        personAId: quickAddForm.targetPersonId,
+        personBId: personId,
+        mode: quickAddForm.spouseStatus,
+      })
+
+      if (quickAddForm.spouseLinkSharedChildren) {
+        const selectedChildIds = Array.from(
+          new Set(
+            quickAddForm.spouseSharedChildIds.filter(
+              (childId) => childId && peopleById[childId] && childId !== quickAddForm.targetPersonId,
+            ),
+          ),
+        )
+
+        selectedChildIds.forEach((childId) => {
+          relationshipsToAdd.push({
+            id: id('rel-parent'),
+            type: 'parent',
+            parentId: personId,
+            childId,
+            mode: quickAddForm.spouseChildRelationType,
+          })
+        })
+      }
+    }
+
+    applyAction({
+      type: 'new_person',
+      title: `Quick add: ${fullName(newPerson)}`,
+      person: newPerson,
+      relationshipsToAdd,
+    })
+
+    setFeedback(`Added ${fullName(newPerson)} as ${quickAddForm.relationType} of ${fullName(peopleById[quickAddForm.targetPersonId])}.`)
+    setShowQuickAddModal(false)
+  }
+
+  function applyAction(item) {
+    captureSnapshot()
+    if (item.type === 'new_person') {
+      setPeople((current) => [...current, item.person])
+      if (item.relationshipsToAdd?.length) {
+        setRelationships((current) => [...current, ...item.relationshipsToAdd])
+      }
+
+      if (item.person.email) {
+        const invite = {
+          id: id('invite'),
+          personId: item.person.id,
+          email: item.person.email,
+          token: id('token'),
+          invitedBy: activeUser.id,
+          createdAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+          status: 'pending',
+        }
+        setInvitations((current) => [...current, invite])
+      }
+      logAction('person_added', fullName(item.person))
+    }
+
+    if (item.type === 'life_event') {
+      const publishedEvent = {
+        ...item.event,
+        approvalStatus: 'approved',
+        approvedBy: activeUser.id,
+        approvedDate: new Date().toISOString(),
+      }
+      setLifeEvents((current) => [...current, publishedEvent])
+      logAction('life_event_published', publishedEvent.title)
+      setNotificationLog((current) => [
+        ...current,
+        {
+          id: id('note'),
+          eventType: publishedEvent.eventType,
+          eventId: publishedEvent.id,
+          deliveredChannels: ['in_app'],
+          status: 'sent',
+          sentAt: new Date().toISOString(),
+          summary: publishedEvent.title,
+        },
+      ])
+    }
+
+    if (item.type === 'clan_name') {
+      setClanNames((current) => [...current, { ...item.clanName, approvalStatus: 'approved' }])
+      logAction('clan_name_published', item.clanName.clanName)
+    }
+
+    if (item.type === 'photo_upload') {
+      const approvedPhoto = { ...item.photo, status: 'approved' }
+      setPhotos((current) => [...current, approvedPhoto])
+      setPeople((current) =>
+        current.map((person) =>
+          person.id === approvedPhoto.personId ? { ...person, profilePhotoId: approvedPhoto.id } : person,
+        ),
+      )
+      logAction('photo_published', approvedPhoto.id)
+    }
+
+    if (item.type === 'tree_link_request') {
+      setTreeLinkRequests((current) =>
+        current.map((request) =>
+          request.id === item.request.id ? { ...request, status: 'approved', approvedBy: activeUser.id } : request,
+        ),
+      )
+      setRelationships((current) => [
+        ...current,
+        {
+          id: id('rel-link'),
+          type: 'tree_link',
+          personId: item.request.personId,
+          linkedTreeName: item.request.linkedTreeName,
+          label: item.request.requestType,
+          status: 'approved',
+        },
+      ])
+      logAction('tree_link_added', item.request.linkedTreeName)
+    }
+  }
+
+  function submitNewPerson(event) {
+    event.preventDefault()
+    if (!personForm.firstName.trim() || !personForm.surname.trim()) {
+      setFeedback('First name and surname are required.')
+      return
+    }
+    if (personForm.partnerStatus !== 'none' && people.length > 0 && !personForm.spouseId) {
+      setFeedback('Select a spouse if partner status is set.')
+      return
+    }
+
+    const personId = id('person')
+    const newPerson = {
+      id: personId,
+      firstName: personForm.firstName.trim(),
+      middleNames: personForm.middleNames.trim(),
+      surname: personForm.surname.trim(),
+      maidenSurname: personForm.maidenSurname.trim(),
+      gender: personForm.gender,
+      dateOfBirth: personForm.dateOfBirth,
+      dateOfBirthYearEstimate: personForm.dateOfBirthYearEstimate,
+      deceased: personForm.deceased,
+      dateOfDeath: personForm.deceased ? personForm.dateOfDeath : '',
+      burialNotes: '',
+      email: personForm.email.trim(),
+      phone: personForm.phone.trim(),
+      address: personForm.address.trim(),
+      notes: personForm.notes.trim(),
+      oralHistoryNotes: personForm.oralHistoryNotes.trim(),
+      clanNameRef: '',
+      motherRef: '',
+      fatherRef: '',
+      spouseRefs: personForm.partnerStatus !== 'none' && personForm.spouseId ? [personForm.spouseId] : [],
+      childrenRefs: [],
+      profilePhotoId: '',
+      visibility: 'whole_tree',
+      createdBy: activeUser.id,
+    }
+
+    const relationshipsToAdd = []
+    if (personForm.parentOneId) {
+      relationshipsToAdd.push({
+        id: id('rel-parent'),
+        type: 'parent',
+        parentId: personForm.parentOneId,
+        childId: personId,
+        mode: personForm.relationType,
+      })
+    }
+    if (personForm.parentTwoId && personForm.parentTwoId !== personForm.parentOneId) {
+      relationshipsToAdd.push({
+        id: id('rel-parent'),
+        type: 'parent',
+        parentId: personForm.parentTwoId,
+        childId: personId,
+        mode: personForm.relationType,
+      })
+    }
+    if (personForm.partnerStatus !== 'none' && personForm.spouseId) {
+      relationshipsToAdd.push({
+        id: id('rel-spouse'),
+        type: 'spouse',
+        personAId: personId,
+        personBId: personForm.spouseId,
+        mode: personForm.partnerStatus,
+      })
+    }
+
+    applyAction({
+      type: 'new_person',
+      title: `New person: ${fullName(newPerson)}`,
+      person: newPerson,
+      relationshipsToAdd,
+    })
+
+    setFeedback(`Added ${fullName(newPerson)}.`)
+    resetPersonForm()
+    setShowAddPersonModal(false)
+  }
+
+  function openEditPersonModal(person) {
+    setEditPersonForm({
+      id: person.id,
+      firstName: person.firstName || '',
+      surname: person.surname || '',
+      gender: person.gender || '',
+      maidenSurname: person.maidenSurname || '',
+      dateOfBirth: person.dateOfBirth || '',
+      dateOfBirthYearEstimate: person.dateOfBirthYearEstimate || '',
+      deceased: Boolean(person.deceased),
+      dateOfDeath: person.dateOfDeath || '',
+      email: person.email || '',
+      phone: person.phone || '',
+      address: person.address || '',
+      notes: person.notes || '',
+    })
+    setShowEditPersonModal(true)
+  }
+
+  function submitEditPerson(event) {
+    event.preventDefault()
+    if (!editPersonForm) return
+    if (!editPersonForm.firstName.trim() || !editPersonForm.surname.trim()) {
+      setFeedback('First name and surname are required.')
+      return
+    }
+
+    captureSnapshot()
+
+    setPeople((current) =>
+      current.map((person) =>
+        person.id === editPersonForm.id
+          ? {
+              ...person,
+              firstName: editPersonForm.firstName.trim(),
+              surname: editPersonForm.surname.trim(),
+              gender: editPersonForm.gender,
+              maidenSurname: editPersonForm.maidenSurname.trim(),
+              dateOfBirth: editPersonForm.dateOfBirth,
+              dateOfBirthYearEstimate: editPersonForm.dateOfBirthYearEstimate,
+              deceased: editPersonForm.deceased,
+              dateOfDeath: editPersonForm.deceased ? editPersonForm.dateOfDeath : '',
+              email: editPersonForm.email.trim(),
+              phone: editPersonForm.phone.trim(),
+              address: editPersonForm.address.trim(),
+              notes: editPersonForm.notes.trim(),
+            }
+          : person,
+      ),
+    )
+
+    logAction('person_updated', `${editPersonForm.firstName.trim()} ${editPersonForm.surname.trim()}`)
+    setFeedback('Person details updated.')
+    setShowEditPersonModal(false)
+    setEditPersonForm(null)
+  }
+
+  function submitPartnerConnection(event) {
+    event.preventDefault()
+    if (!partnerForm.partnerOneId || !partnerForm.partnerTwoId) {
+      setFeedback('Select both partners to connect them.')
+      return
+    }
+    if (partnerForm.partnerOneId === partnerForm.partnerTwoId) {
+      setFeedback('Choose two different people to create a partner connection.')
+      return
+    }
+
+    const alreadyLinked = relationships.some(
+      (relationship) =>
+        relationship.type === 'spouse' &&
+        ((relationship.personAId === partnerForm.partnerOneId && relationship.personBId === partnerForm.partnerTwoId) ||
+          (relationship.personAId === partnerForm.partnerTwoId && relationship.personBId === partnerForm.partnerOneId)),
+    )
+
+    if (alreadyLinked) {
+      setFeedback('These partners are already connected.')
+      return
+    }
+
+    captureSnapshot()
+
+    const relationship = {
+      id: id('rel-spouse'),
+      type: 'spouse',
+      personAId: partnerForm.partnerOneId,
+      personBId: partnerForm.partnerTwoId,
+      mode: partnerForm.relationshipMode,
+    }
+
+    setRelationships((current) => [...current, relationship])
+    logAction(
+      'partner_connected',
+      `${fullName(peopleById[partnerForm.partnerOneId])} and ${fullName(peopleById[partnerForm.partnerTwoId])}`,
+    )
+    setFeedback('Partner connection added.')
+    setPartnerForm({ partnerOneId: '', partnerTwoId: '', relationshipMode: 'married' })
+    setShowPartnerModal(false)
+  }
+
+  function submitInvitation(event) {
+    event.preventDefault()
+    if (!inviteForm.personId || !inviteForm.email.trim()) {
+      setFeedback('Choose a person and provide an email for invitation.')
+      return
+    }
+
+    const invite = {
+      id: id('invite'),
+      personId: inviteForm.personId,
+      email: inviteForm.email.trim(),
+      token: id('token'),
+      invitedBy: activeUser.id,
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + INVITE_EXPIRY_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+      status: 'pending',
+    }
+    setInvitations((current) => [...current, invite])
+    logAction('invite_sent', `Invitation sent to ${invite.email}`)
+    setFeedback(`Invitation queued for ${invite.email}. Expires in ${INVITE_EXPIRY_DAYS} days.`)
+    setInviteForm({ personId: '', email: '' })
+  }
+
+  function acceptInvitation(invitationId) {
+    const invitation = invitations.find((item) => item.id === invitationId)
+    if (!invitation) return
+
+    const expired = isExpired(invitation.expiresAt)
+    if (expired) {
+      setInvitations((current) =>
+        current.map((item) => (item.id === invitationId ? { ...item, status: 'expired' } : item)),
+      )
+      setFeedback('Invitation has expired. Please resend a new invitation.')
+      return
+    }
+
+    setInvitations((current) =>
+      current.map((item) =>
+        item.id === invitationId ? { ...item, status: 'accepted', acceptedAt: new Date().toISOString() } : item,
+      ),
+    )
+    logAction('invite_accepted', `${invitation.email} accepted invitation`)
+    setFeedback(`${invitation.email} accepted.`)
+  }
+
+  function submitEvent(event) {
+    event.preventDefault()
+    if (!eventForm.personId || !eventForm.title.trim() || !eventForm.eventDate) {
+      setFeedback('Person, title, and event date are required.')
+      return
+    }
+
+    applyAction({
+      type: 'life_event',
+      title: `Life event: ${eventForm.title.trim()}`,
+      event: {
+        id: id('event'),
+        personId: eventForm.personId,
+        eventType: eventForm.eventType,
+        title: eventForm.title.trim(),
+        description: eventForm.description.trim(),
+        eventDate: eventForm.eventDate,
+        createdBy: activeUser.id,
+        approvalStatus: 'approved',
+        approvedBy: activeUser.id,
+        approvedDate: new Date().toISOString(),
+        visibilityLevel: eventForm.visibilityLevel,
+        attachmentUrl: eventForm.attachmentUrl.trim(),
+      },
+    })
+
+    setFeedback('Life event published.')
+    setEventForm({
+      personId: '',
+      eventType: 'new_business',
+      title: '',
+      description: '',
+      eventDate: '',
+      visibilityLevel: 'whole_tree',
+      attachmentUrl: '',
+    })
+  }
+
+  function submitClanName(event) {
+    event.preventDefault()
+    if (!clanForm.surname.trim() || !clanForm.clanName.trim()) {
+      setFeedback('Surname and clan name are required.')
+      return
+    }
+
+    applyAction({
+      type: 'clan_name',
+      title: `Clan name: ${clanForm.clanName.trim()} (${clanForm.surname.trim()})`,
+      clanName: {
+        id: id('clan'),
+        surname: clanForm.surname.trim(),
+        clanName: clanForm.clanName.trim(),
+        language: clanForm.language,
+        description: clanForm.description.trim(),
+        originStory: clanForm.originStory.trim(),
+        notes: clanForm.notes.trim(),
+        addedBy: activeUser.id,
+        approvalStatus: 'approved',
+      },
+    })
+
+    setFeedback('Clan name published.')
+    setClanForm({
+      surname: familyTree?.surnameRoot || '',
+      clanName: '',
+      language: 'isiXhosa',
+      description: '',
+      originStory: '',
+      notes: '',
+    })
+  }
+
+  function submitPhoto(event) {
+    event.preventDefault()
+    if (!photoForm.personId || !photoForm.sourceUrl.trim()) {
+      setFeedback('Select a person and enter a photo URL.')
+      return
+    }
+
+    applyAction({
+      type: 'photo_upload',
+      title: `Photo upload for ${fullName(peopleById[photoForm.personId])}`,
+      photo: {
+        id: id('photo'),
+        personId: photoForm.personId,
+        uploadedBy: activeUser.id,
+        sourceUrl: photoForm.sourceUrl.trim(),
+        status: 'approved',
+        reason: '',
+      },
+    })
+
+    setFeedback('Photo added and visible on profile.')
+    setPhotoForm({ personId: '', sourceUrl: '' })
+  }
+
+  function submitTreeLinkRequest(event) {
+    event.preventDefault()
+    if (!treeLinkForm.personId || !treeLinkForm.linkedTreeName.trim()) {
+      setFeedback('Choose a person and add the linked tree name.')
+      return
+    }
+
+    const request = {
+      id: id('treelink'),
+      personId: treeLinkForm.personId,
+      linkedTreeName: treeLinkForm.linkedTreeName.trim(),
+      requestType: treeLinkForm.requestType,
+      requestedBy: activeUser.id,
+      status: 'pending',
+    }
+
+    setTreeLinkRequests((current) => [...current, request])
+    applyAction({
+      type: 'tree_link_request',
+      title: `Tree link request: ${fullName(peopleById[treeLinkForm.personId])}`,
+      request,
+    })
+
+    setFeedback('Cross-tree link added.')
+    setTreeLinkForm({ personId: '', linkedTreeName: '', requestType: 'marriage' })
+  }
+
+  function removeApprovedPhoto(photoId) {
+    setPhotos((current) => current.filter((photo) => photo.id !== photoId))
+    setPeople((current) =>
+      current.map((person) =>
+        person.profilePhotoId === photoId ? { ...person, profilePhotoId: '' } : person,
+      ),
+    )
+    logAction('photo_removed', photoId)
+    setFeedback('Photo removed.')
+  }
+
+  const tabs = [
+    { id: 'tree', label: 'Family Tree' },
+    { id: 'events', label: 'Life Events' },
+    { id: 'clan', label: 'Clan Names' },
+    { id: 'invitations', label: 'Invitations' },
+    { id: 'settings', label: 'Settings' },
+  ]
+
+  const authHighlights =
+    authMode === 'login'
+      ? [
+          'Private, local-first family data',
+          'Fast access to your saved trees',
+          'Optional Google sign-in support',
+        ]
+      : [
+          'Create a secure family archive',
+          'Add relatives, events, and photos later',
+          'Switch to Google sign-in anytime',
+        ]
+
+  if (authLoading) {
+    return (
+      <main className="app-shell">
+        <section className="auth-shell">
+          <div className="auth-card">
+            <h2>Restoring your session…</h2>
+            <p>Checking your saved family tree data securely.</p>
+          </div>
+        </section>
+      </main>
+    )
+  }
+
+  if (!currentUser) {
+    return (
+      <main className="app-shell">
+        <section className="auth-shell auth-shell--login">
+          <div className="auth-card auth-card--login">
+            <aside className="auth-hero">
+              <p className="eyebrow">Family Tree Access</p>
+              <h2>{authMode === 'login' ? 'Welcome back to your family story' : 'Create a home for your family history'}</h2>
+              <p className="auth-note">
+                {authMode === 'login'
+                  ? 'Sign in to continue where you left off and keep your tree moving forward.'
+                  : 'Create a secure account and start building a family archive that feels easy to return to.'}
+              </p>
+              <div className="auth-highlights" aria-label="Key benefits">
+                {authHighlights.map((item) => (
+                  <div key={item} className="auth-highlight">
+                    <span className="auth-highlight-dot" aria-hidden="true" />
+                    <span>{item}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="auth-hero-card">
+                <span className="auth-hero-label">Private workspace</span>
+                <strong>Keep relatives, photos, and events in one place.</strong>
+                <p>Designed to feel calm, personal, and quick to use on any screen.</p>
+              </div>
+            </aside>
+            <div className="auth-panel">
+              <div className="auth-head">
+                <div>
+                  <p className="eyebrow">{authMode === 'login' ? 'Sign in' : 'Register'}</p>
+                  <h2>{authMode === 'login' ? 'Sign in to your family tree' : 'Create your account'}</h2>
+                  <p className="auth-note">
+                    {authMode === 'login'
+                      ? 'Enter your account details to continue managing your tree.'
+                      : 'Create a secure account to save your family tree data locally.'}
+                  </p>
+                </div>
+                <div className="auth-toggle">
+                  <button
+                    type="button"
+                    className={authMode === 'login' ? 'auth-mode is-active' : 'auth-mode'}
+                    onClick={() => setAuthMode('login')}
+                  >
+                    Sign in
+                  </button>
+                  <button
+                    type="button"
+                    className={authMode === 'register' ? 'auth-mode is-active' : 'auth-mode'}
+                    onClick={() => setAuthMode('register')}
+                  >
+                    Register
+                  </button>
+                </div>
+              </div>
+              <form
+                className="auth-form"
+                onSubmit={async (event) => {
+                  event.preventDefault()
+                  if (authMode === 'login') {
+                    await signIn(authForm.username, authForm.password)
+                  } else {
+                    await registerAccount(authForm.username, authForm.password, authForm.fullName)
+                  }
+                }}
+              >
+                {authMode === 'register' && (
+                  <label>
+                    Full name
+                    <input
+                      value={authForm.fullName}
+                      onChange={(event) => setAuthForm((current) => ({ ...current, fullName: event.target.value }))}
+                      required
+                    />
+                  </label>
+                )}
+                <label>
+                  Username
+                  <input
+                    value={authForm.username}
+                    onChange={(event) => setAuthForm((current) => ({ ...current, username: event.target.value }))}
+                    required
+                  />
+                </label>
+                <label>
+                  Password
+                  <input
+                    type="password"
+                    value={authForm.password}
+                    onChange={(event) => setAuthForm((current) => ({ ...current, password: event.target.value }))}
+                    required
+                  />
+                </label>
+                <div className="actions auth-actions">
+                  <button type="submit" className="btn-primary full-width">
+                    {authMode === 'login' ? 'Sign In' : 'Create Account'}
+                  </button>
+                </div>
+              </form>
+              <div className="google-signin-block">
+                <div className="google-button-box" ref={googleButtonRef} />
+                {!GOOGLE_CLIENT_ID && (
+                  <p className="muted">Set VITE_GOOGLE_CLIENT_ID in your .env file to enable real Google sign-in.</p>
+                )}
+              </div>
+              {feedback && <p className="feedback auth-feedback">{feedback}</p>}
+            </div>
+          </div>
+        </section>
+      </main>
+    )
+  }
+
+  if (currentUser && (showTreeChooser || !familyTree)) {
+    return (
+      <main className="app-shell">
+        <section className="auth-shell">
+          <div className="auth-card">
+            <div className="auth-head">
+              <div>
+                <p className="eyebrow">Family Tree Selection</p>
+                <h2>Choose or create a family tree</h2>
+                <p className="auth-note">
+                  Select an existing family tree or create a new one before you manage your tree.
+                </p>
+              </div>
+            </div>
+
+            {familyTrees.length > 0 ? (
+              <div className="tree-selection-list">
+                {familyTrees.map((tree) => (
+                  <div key={tree.id} className="queue-card">
+                    <h3>{tree.name}</h3>
+                    <p>Root surname: {tree.surnameRoot || 'Not set'}</p>
+                    <p>Timezone: {tree.timezone}</p>
+                    <div className="actions">
+                      <button type="button" className="btn-primary" onClick={() => selectFamilyTree(tree.id)}>
+                        Open tree
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p>No family trees exist yet. Create one to get started.</p>
+            )}
+
+            {!showCreateTreeForm ? (
+              <div className="actions auth-actions">
+                <button type="button" className="btn-primary full-width" onClick={() => setShowCreateTreeForm(true)}>
+                  Create a new family tree
+                </button>
+              </div>
+            ) : (
+              <form className="auth-form" onSubmit={createFamilyTree}>
+                <label>
+                  Tree name
+                  <input
+                    value={treeForm.name}
+                    onChange={(event) => setTreeForm((current) => ({ ...current, name: event.target.value }))}
+                    required
+                  />
+                </label>
+                <label>
+                  Root surname
+                  <input
+                    value={treeForm.surnameRoot}
+                    onChange={(event) => setTreeForm((current) => ({ ...current, surnameRoot: event.target.value }))}
+                  />
+                </label>
+                <label>
+                  Timezone
+                  <input
+                    value={treeForm.timezone}
+                    onChange={(event) => setTreeForm((current) => ({ ...current, timezone: event.target.value }))}
+                  />
+                </label>
+                <div className="actions auth-actions">
+                  <button type="submit" className="btn-primary full-width">
+                    Create family tree
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost full-width"
+                    onClick={() => {
+                      setShowCreateTreeForm(false)
+                      setTreeForm({ name: 'My Family Tree', surnameRoot: '', timezone: DEFAULT_TIMEZONE })
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {feedback && <p className="feedback auth-feedback">{feedback}</p>}
+          </div>
+        </section>
+      </main>
+    )
+  }
+
+  return (
+    <main className="app-shell">
+      <header className="hero">
+        <div>
+          <p className="eyebrow">Single-User Focus Mode</p>
+          <h1>{APP_NAME}</h1>
+          <p className="subcopy">
+            {familyTree.name}: unlimited generations, culturally aware lineage records, and direct publishing for one owner.
+          </p>
+        </div>
+        <div className="hero-meta">
+          <div className="timezone">Owner: {currentUser?.fullName || activeUser.fullName}</div>
+          <div className="timezone">Timezone: {familyTree.timezone}</div>
+          <button type="button" className="btn-ghost" onClick={signOut}>
+            Logout
+          </button>
+        </div>
+      </header>
+
+      <section className="stats-row">
+        <article className="stat-card">
+          <h3>{dashboardStats.totalPeople}</h3>
+          <p>People on tree</p>
+        </article>
+        <article className="stat-card">
+          <h3>{dashboardStats.invites}</h3>
+          <p>Open invitations</p>
+        </article>
+        <article className="stat-card">
+          <h3>
+            {dashboardStats.living}/{dashboardStats.deceased}
+          </h3>
+          <p>Living / Deceased</p>
+        </article>
+        <article className="stat-card">
+          <h3>{lifeEvents.length}</h3>
+          <p>Published events</p>
+        </article>
+      </section>
+
+      <nav className="tabs" aria-label="Main sections">
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            className={activeTab === tab.id ? 'tab is-active' : 'tab'}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </nav>
+
+      {feedback && <p className="feedback">{feedback}</p>}
+
+      {activeTab === 'tree' && (
+        <section className="panel tree-panel">
+          <div className="panel-head">
+            <h2>Interactive Family Tree</h2>
+            <div className="toolbar">
+              <label>
+                Search
+                <input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Name, surname, email, clan"
+                />
+              </label>
+
+              <label>
+                Zoom
+                <input
+                  type="range"
+                  min="0.7"
+                  max="1.5"
+                  step="0.1"
+                  value={treeZoom}
+                  onChange={(event) => setTreeZoom(Number(event.target.value))}
+                />
+              </label>
+
+              <div className="toolbar-actions">
+                <button type="button" className="btn-primary" onClick={() => setShowAddPersonModal(true)}>
+                  Add New Person
+                </button>
+                <button type="button" className="btn-ghost" onClick={undoLastChange} disabled={historyStack.length === 0}>
+                  Undo
+                </button>
+                {hiddenCount > 0 && (
+                  <button type="button" className="btn-ghost" onClick={showAllHiddenCards}>
+                    Show Hidden ({hiddenCount})
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="tree-and-profile">
+            <div className="tree-scroll" aria-label="Tree panning area">
+              <div className="tree-canvas" style={{ transform: `scale(${treeZoom})` }} ref={treeCanvasRef}>
+                <svg
+                  className="connector-layer"
+                  width={connectorSize.width}
+                  height={connectorSize.height}
+                  viewBox={`0 0 ${connectorSize.width} ${connectorSize.height}`}
+                  preserveAspectRatio="none"
+                  aria-hidden="true"
+                >
+                  {connectorLines.map((line) => (
+                    <path
+                      key={line.id}
+                      d={line.d}
+                      className={line.kind === 'spouse' ? 'connector-path connector-path-spouse' : 'connector-path'}
+                    />
+                  ))}
+                </svg>
+                {lineageLevels.length === 0 ? (
+                  <div className="empty-state">No tree nodes match your search.</div>
+                ) : (
+                  lineageLevels.map((level, levelIndex) => (
+                    <div key={`generation-${level.generation || levelIndex + 1}`}>
+                      <div className="level-row">
+                        <div className="level-label">Generation {level.generation || levelIndex + 1}</div>
+                        <div className="node-row">
+                          {groupGenerationPeople(level.peopleIds, relationships).map((group, groupIndex) => (
+                            <div
+                              key={`group-${level.generation || levelIndex + 1}-${groupIndex}`}
+                              className={[
+                                group.length > 1 ? 'partner-group' : 'single-group',
+                                group.some((personId) => isChildOfSpousePair(personId, relationships))
+                                  ? 'family-branch-lower'
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' ')}
+                            >
+                              {group.map((personId) => {
+                                const person = peopleById[personId]
+                                if (!person) return null
+                                const photo = photos.find((item) => item.id === person.profilePhotoId && item.status === 'approved')
+                                const age = calculateAge(
+                                  person.dateOfBirth,
+                                  person.deceased ? person.dateOfDeath : '',
+                                  person.dateOfBirthYearEstimate,
+                                )
+                                const isCenter = person.id === selectedPersonId
+                                return (
+                                  <article
+                                    key={person.id}
+                                    className={isCenter ? 'person-node is-center' : 'person-node'}
+                                    data-person-id={person.id}
+                                    onClick={() => selectPerson(person.id)}
+                                    role="button"
+                                    tabIndex={0}
+                                    onKeyDown={(event) => {
+                                      if (event.key === 'Enter') selectPerson(person.id)
+                                    }}
+                                  >
+                                    <div className="avatar-wrap">
+                                      {photo ? <img src={photo.sourceUrl} alt={fullName(person)} /> : <span>{initials(person)}</span>}
+                                    </div>
+                                    <div className="node-copy">
+                                      <h3>{fullName(person)}</h3>
+                                      <p>{person.maidenSurname ? `Maiden: ${person.maidenSurname}` : person.gender || 'Gender not set'}</p>
+                                      <p>
+                                        {person.deceased ? 'Deceased' : 'Living'}
+                                        {age !== null ? `, age ${age}` : ''}
+                                      </p>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="mini"
+                                      onClick={(event) => {
+                                        event.stopPropagation()
+                                        setCollapsed((current) => ({ ...current, [person.id]: !current[person.id] }))
+                                      }}
+                                    >
+                                      {collapsed[person.id] ? 'Expand branch' : 'Collapse branch'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="mini mini-delete"
+                                      onClick={(event) => {
+                                        event.stopPropagation()
+                                        requestDeletePerson(person.id)
+                                      }}
+                                      aria-label={`Delete ${fullName(person)}`}
+                                      title={`Delete ${fullName(person)}`}
+                                    >
+                                      🗑
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="mini"
+                                      onClick={(event) => {
+                                        event.stopPropagation()
+                                        openQuickAddModal(person.id, 'child')
+                                      }}
+                                    >
+                                      Quick add
+                                    </button>
+                                  </article>
+                                )
+                              })}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {selectedPerson && (
+              <aside className="profile-panel">
+                <h3>{fullName(selectedPerson)}</h3>
+                <button type="button" className="btn-ghost" onClick={() => openEditPersonModal(selectedPerson)}>
+                  Edit Card
+                </button>
+                <p>{selectedPerson.email || 'No email attached'}</p>
+                <p>{selectedPerson.phone || 'No phone attached'}</p>
+                <p>
+                  {selectedPerson.dateOfBirth
+                    ? `Born ${selectedPerson.dateOfBirth}`
+                    : selectedPerson.dateOfBirthYearEstimate
+                      ? `Estimated birth year ${selectedPerson.dateOfBirthYearEstimate}`
+                      : 'Birth date unknown'}
+                </p>
+                {selectedPerson.deceased && selectedPerson.dateOfDeath && <p>Died {selectedPerson.dateOfDeath}</p>}
+                <div className="chip-row">
+                  <span className="chip">Parents: {selectedSummary.parents.length}</span>
+                  <span className="chip">Spouses: {selectedSummary.spouses.length}</span>
+                  <span className="chip">Siblings: {selectedSummary.siblings.length}</span>
+                  <span className="chip">Children: {selectedSummary.children.length}</span>
+                </div>
+                <div className="stack">
+                  {selectedSummary.siblings.length > 0 && <p className="muted">Siblings (click to reveal/select):</p>}
+                  {selectedSummary.siblings.map((person) => (
+                    <button key={person.id} type="button" className="btn-ghost" onClick={() => revealPerson(person.id)}>
+                      {fullName(person)} {hiddenCards[person.id] ? '(hidden)' : ''}
+                    </button>
+                  ))}
+
+                  {[...selectedSummary.parents, ...selectedSummary.spouses, ...selectedSummary.children].length > 0 && (
+                    <p className="muted">Other related people (click to reveal/select):</p>
+                  )}
+                  {[...selectedSummary.parents, ...selectedSummary.spouses, ...selectedSummary.children].map((person) => (
+                    <button key={person.id} type="button" className="btn-ghost" onClick={() => revealPerson(person.id)}>
+                      {fullName(person)} {hiddenCards[person.id] ? '(hidden)' : ''}
+                    </button>
+                  ))}
+                </div>
+                <p>{selectedPerson.notes || 'No profile notes yet.'}</p>
+              </aside>
+            )}
+          </div>
+
+        </section>
+      )}
+
+      {showAddPersonModal && (
+        <div className="modal-backdrop" onClick={() => setShowAddPersonModal(false)} role="presentation">
+          <div className="modal-card" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="modal-head">
+              <h3>Add Person</h3>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  setShowAddPersonModal(false)
+                  resetPersonForm()
+                }}
+              >
+                Close
+              </button>
+            </div>
+            <form className="grid-form modal-form" onSubmit={submitNewPerson}>
+              <label>
+                First name *
+                <input
+                  value={personForm.firstName}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, firstName: event.target.value }))}
+                  required
+                />
+              </label>
+              <label>
+                Surname *
+                <input
+                  value={personForm.surname}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, surname: event.target.value }))}
+                  required
+                />
+              </label>
+              <label>
+                Gender
+                <select
+                  value={personForm.gender}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, gender: event.target.value }))}
+                >
+                  <option value="">Select gender</option>
+                  <option value="female">Female</option>
+                  <option value="male">Male</option>
+                </select>
+              </label>
+              <label>
+                Maiden surname
+                <input
+                  value={personForm.maidenSurname}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, maidenSurname: event.target.value }))}
+                />
+              </label>
+              <label>
+                Date of birth
+                <input
+                  type="date"
+                  value={personForm.dateOfBirth}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, dateOfBirth: event.target.value }))}
+                />
+              </label>
+              <label>
+                Status
+                <select
+                  value={personForm.deceased ? 'deceased' : 'alive'}
+                  onChange={(event) =>
+                    setPersonForm((current) => ({
+                      ...current,
+                      deceased: event.target.value === 'deceased',
+                      dateOfDeath: event.target.value === 'deceased' ? current.dateOfDeath : '',
+                    }))
+                  }
+                >
+                  <option value="alive">Alive</option>
+                  <option value="deceased">Deceased</option>
+                </select>
+              </label>
+              <label>
+                Date of death
+                <input
+                  type="date"
+                  value={personForm.dateOfDeath}
+                  disabled={!personForm.deceased}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, dateOfDeath: event.target.value }))}
+                />
+              </label>
+              <label>
+                Estimated birth year
+                <input
+                  type="number"
+                  min="1700"
+                  max="2100"
+                  value={personForm.dateOfBirthYearEstimate}
+                  onChange={(event) =>
+                    setPersonForm((current) => ({ ...current, dateOfBirthYearEstimate: event.target.value }))
+                  }
+                />
+              </label>
+              <label>
+                Email (optional)
+                <input
+                  type="email"
+                  value={personForm.email}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, email: event.target.value }))}
+                />
+              </label>
+              <label>
+                Phone number (optional)
+                <input
+                  type="tel"
+                  value={personForm.phone}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, phone: event.target.value }))}
+                />
+              </label>
+              <label>
+                Mother
+                <select
+                  value={personForm.parentOneId}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, parentOneId: event.target.value }))}
+                >
+                  <option value="">None</option>
+                  {people
+                    .filter((person) => person.gender === 'female')
+                    .map((person) => (
+                      <option key={person.id} value={person.id}>
+                        {fullName(person)}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <label>
+                Father
+                <select
+                  value={personForm.parentTwoId}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, parentTwoId: event.target.value }))}
+                >
+                  <option value="">None</option>
+                  {people
+                    .filter((person) => person.gender === 'male')
+                    .map((person) => (
+                      <option key={person.id} value={person.id}>
+                        {fullName(person)}
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <p className="muted full-width">
+                To add children with different fathers: keep the same Mother for each child and select the relevant Father for
+                that child.
+              </p>
+              <label>
+                Partner status
+                <select
+                  value={personForm.partnerStatus}
+                  onChange={(event) =>
+                    setPersonForm((current) => ({
+                      ...current,
+                      partnerStatus: event.target.value,
+                      spouseId: event.target.value === 'none' ? '' : current.spouseId,
+                    }))
+                  }
+                >
+                  <option value="none">No partner set</option>
+                  <option value="partner">Partnered</option>
+                  <option value="married">Married</option>
+                </select>
+              </label>
+              <label>
+                Spouse
+                <select
+                  value={personForm.spouseId}
+                  disabled={personForm.partnerStatus === 'none'}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, spouseId: event.target.value }))}
+                >
+                  <option value="">
+                    {personForm.partnerStatus === 'none' ? 'Set partner status first' : 'Select spouse'}
+                  </option>
+                  {people.map((person) => (
+                    <option key={person.id} value={person.id}>
+                      {fullName(person)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Relationship type
+                <select
+                  value={personForm.relationType}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, relationType: event.target.value }))}
+                >
+                  <option value="biological">Biological</option>
+                  <option value="adoptive">Adoptive</option>
+                  <option value="step">Step</option>
+                </select>
+              </label>
+              <label className="full-width">
+                Notes
+                <textarea
+                  value={personForm.notes}
+                  onChange={(event) => setPersonForm((current) => ({ ...current, notes: event.target.value }))}
+                  rows={3}
+                />
+              </label>
+              <button type="submit" className="btn-primary full-width">
+                Add person
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {showQuickAddModal && (
+        <div className="modal-backdrop" onClick={() => setShowQuickAddModal(false)} role="presentation">
+          <div className="modal-card" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="modal-head">
+              <h3>Quick Add Person</h3>
+              <button type="button" className="btn-ghost" onClick={() => setShowQuickAddModal(false)}>
+                Close
+              </button>
+            </div>
+            <form className="grid-form modal-form" onSubmit={submitQuickAdd}>
+              <label className="full-width">
+                Link to
+                <input value={peopleById[quickAddForm.targetPersonId] ? fullName(peopleById[quickAddForm.targetPersonId]) : ''} disabled />
+              </label>
+              <label>
+                Relationship
+                <select
+                  value={quickAddForm.relationType}
+                  onChange={(event) => {
+                    const nextRelationType = event.target.value
+                    setQuickAddForm((current) => {
+                      const linkedGender = (peopleById[current.targetPersonId]?.gender || '').toLowerCase()
+                      return {
+                        ...current,
+                        relationType: nextRelationType,
+                        siblingRelationType:
+                          nextRelationType === 'sibling' ? current.siblingRelationType : 'biological',
+                        parentRelationshipType:
+                          nextRelationType === 'parent' ? current.parentRelationshipType : 'biological',
+                        parentIncludeSecondParent: nextRelationType === 'parent' ? current.parentIncludeSecondParent : false,
+                        parentSecondParentId: nextRelationType === 'parent' ? current.parentSecondParentId : '',
+                        spouseStatus: nextRelationType === 'spouse' ? current.spouseStatus : 'partner',
+                        spouseLinkSharedChildren:
+                          nextRelationType === 'spouse' ? current.spouseLinkSharedChildren : false,
+                        spouseSharedChildIds: nextRelationType === 'spouse' ? current.spouseSharedChildIds : [],
+                        spouseChildRelationType:
+                          nextRelationType === 'spouse' ? current.spouseChildRelationType : 'biological',
+                        childMotherId:
+                          nextRelationType === 'child' && linkedGender === 'female' ? current.targetPersonId : '',
+                        childFatherId:
+                          nextRelationType === 'child' && linkedGender === 'male' ? current.targetPersonId : '',
+                      }
+                    })
+                  }}
+                >
+                  <option value="parent">Parent</option>
+                  <option value="sibling">Sibling</option>
+                  <option value="child">Child</option>
+                  <option value="spouse">Spouse</option>
+                </select>
+              </label>
+              {quickAddForm.relationType === 'child' && (
+                <>
+                  {(peopleById[quickAddForm.targetPersonId]?.gender || '').toLowerCase() === 'female' && (
+                    <p className="muted full-width">
+                      Biological mother is set to the linked person. Select the biological father below.
+                    </p>
+                  )}
+                  {(peopleById[quickAddForm.targetPersonId]?.gender || '').toLowerCase() === 'male' && (
+                    <p className="muted full-width">
+                      Biological father is set to the linked person. Select the biological mother below.
+                    </p>
+                  )}
+                  {!['female', 'male'].includes((peopleById[quickAddForm.targetPersonId]?.gender || '').toLowerCase()) && (
+                    <p className="muted full-width">
+                      Linked person has no gender set. Select one or both biological parents below.
+                    </p>
+                  )}
+                  {['female', 'male'].includes((peopleById[quickAddForm.targetPersonId]?.gender || '').toLowerCase()) && (
+                    <label className="full-width">
+                      <input
+                        type="checkbox"
+                        checked={quickAddForm.childIncludeSecondParent}
+                        onChange={(event) =>
+                          setQuickAddForm((current) => ({
+                            ...current,
+                            childIncludeSecondParent: event.target.checked,
+                            childMotherId:
+                              (peopleById[current.targetPersonId]?.gender || '').toLowerCase() === 'male' &&
+                              !event.target.checked
+                                ? ''
+                                : current.childMotherId,
+                            childFatherId:
+                              (peopleById[current.targetPersonId]?.gender || '').toLowerCase() === 'female' &&
+                              !event.target.checked
+                                ? ''
+                                : current.childFatherId,
+                          }))
+                        }
+                      />
+                      Add 2nd parent
+                    </label>
+                  )}
+                  {(peopleById[quickAddForm.targetPersonId]?.gender || '').toLowerCase() === 'male' &&
+                    quickAddForm.childIncludeSecondParent && (
+                    <label>
+                      Biological mother
+                      <select
+                        value={quickAddForm.childMotherId}
+                        onChange={(event) =>
+                          setQuickAddForm((current) => ({ ...current, childMotherId: event.target.value }))
+                        }
+                      >
+                        <option value="">None</option>
+                        {people
+                          .filter((person) => person.gender === 'female' && person.id !== quickAddForm.targetPersonId)
+                          .map((person) => (
+                            <option key={person.id} value={person.id}>
+                              {fullName(person)}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                  )}
+                  {(peopleById[quickAddForm.targetPersonId]?.gender || '').toLowerCase() === 'female' &&
+                    quickAddForm.childIncludeSecondParent && (
+                    <label>
+                      Biological father
+                      <select
+                        value={quickAddForm.childFatherId}
+                        onChange={(event) =>
+                          setQuickAddForm((current) => ({ ...current, childFatherId: event.target.value }))
+                        }
+                      >
+                        <option value="">None</option>
+                        {people
+                          .filter((person) => person.gender === 'male' && person.id !== quickAddForm.targetPersonId)
+                          .map((person) => (
+                            <option key={person.id} value={person.id}>
+                              {fullName(person)}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                  )}
+                  {!['female', 'male'].includes((peopleById[quickAddForm.targetPersonId]?.gender || '').toLowerCase()) && (
+                    <>
+                      <label>
+                        Biological mother
+                        <select
+                          value={quickAddForm.childMotherId}
+                          onChange={(event) =>
+                            setQuickAddForm((current) => ({ ...current, childMotherId: event.target.value }))
+                          }
+                        >
+                          <option value="">None</option>
+                          {people
+                            .filter((person) => person.gender === 'female' && person.id !== quickAddForm.targetPersonId)
+                            .map((person) => (
+                              <option key={person.id} value={person.id}>
+                                {fullName(person)}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <label>
+                        Biological father
+                        <select
+                          value={quickAddForm.childFatherId}
+                          onChange={(event) =>
+                            setQuickAddForm((current) => ({ ...current, childFatherId: event.target.value }))
+                          }
+                        >
+                          <option value="">None</option>
+                          {people
+                            .filter((person) => person.gender === 'male' && person.id !== quickAddForm.targetPersonId)
+                            .map((person) => (
+                              <option key={person.id} value={person.id}>
+                                {fullName(person)}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    </>
+                  )}
+                </>
+              )}
+              {quickAddForm.relationType === 'spouse' && (
+                <>
+                  <label>
+                    Partner status
+                    <select
+                      value={quickAddForm.spouseStatus}
+                      onChange={(event) =>
+                        setQuickAddForm((current) => ({ ...current, spouseStatus: event.target.value }))
+                      }
+                    >
+                      <option value="partner">Partnered</option>
+                      <option value="married">Married</option>
+                    </select>
+                  </label>
+
+                  {quickAddLinkedChildren.length > 0 ? (
+                    <>
+                      <label className="full-width">
+                        <input
+                          type="checkbox"
+                          checked={quickAddForm.spouseLinkSharedChildren}
+                          onChange={(event) =>
+                            setQuickAddForm((current) => ({
+                              ...current,
+                              spouseLinkSharedChildren: event.target.checked,
+                              spouseSharedChildIds: event.target.checked ? current.spouseSharedChildIds : [],
+                            }))
+                          }
+                        />
+                        Link selected existing children with this spouse
+                      </label>
+
+                      {quickAddForm.spouseLinkSharedChildren && (
+                        <>
+                          <label>
+                            Child relationship type
+                            <select
+                              value={quickAddForm.spouseChildRelationType}
+                              onChange={(event) =>
+                                setQuickAddForm((current) => ({ ...current, spouseChildRelationType: event.target.value }))
+                              }
+                            >
+                              <option value="biological">Biological</option>
+                              <option value="adoptive">Adoptive</option>
+                              <option value="step">Step</option>
+                            </select>
+                          </label>
+                          <div className="stack full-width">
+                            <p className="muted">Select children to share with this spouse:</p>
+                            {quickAddLinkedChildren.map((child) => (
+                              <label key={child.id}>
+                                <input
+                                  type="checkbox"
+                                  checked={quickAddForm.spouseSharedChildIds.includes(child.id)}
+                                  onChange={(event) =>
+                                    setQuickAddForm((current) => ({
+                                      ...current,
+                                      spouseSharedChildIds: event.target.checked
+                                        ? Array.from(new Set([...current.spouseSharedChildIds, child.id]))
+                                        : current.spouseSharedChildIds.filter((idValue) => idValue !== child.id),
+                                    }))
+                                  }
+                                />
+                                {fullName(child)}
+                              </label>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <p className="muted full-width">No existing linked children found for this person yet.</p>
+                  )}
+                </>
+              )}
+              {quickAddForm.relationType === 'sibling' && (
+                <label>
+                  Relationship type
+                  <select
+                    value={quickAddForm.siblingRelationType}
+                    onChange={(event) =>
+                      setQuickAddForm((current) => ({ ...current, siblingRelationType: event.target.value }))
+                    }
+                  >
+                    <option value="biological">Biological</option>
+                    <option value="adoptive">Adoptive</option>
+                    <option value="step">Step</option>
+                  </select>
+                </label>
+              )}
+              <label>
+                First name *
+                <input
+                  value={quickAddForm.firstName}
+                  onChange={(event) => setQuickAddForm((current) => ({ ...current, firstName: event.target.value }))}
+                  required
+                />
+              </label>
+              <label>
+                Surname *
+                <input
+                  value={quickAddForm.surname}
+                  onChange={(event) => setQuickAddForm((current) => ({ ...current, surname: event.target.value }))}
+                  required
+                />
+              </label>
+              <label>
+                Gender *
+                <select
+                  value={quickAddForm.gender}
+                  onChange={(event) => setQuickAddForm((current) => ({ ...current, gender: event.target.value }))}
+                  required
+                >
+                  <option value="">Select gender</option>
+                  <option value="female">Female</option>
+                  <option value="male">Male</option>
+                </select>
+              </label>
+              {quickAddForm.relationType === 'spouse' &&
+                (((peopleById[quickAddForm.targetPersonId]?.gender || '').toLowerCase() === 'female') ||
+                  quickAddForm.gender === 'female') && (
+                <label>
+                  Maiden surname
+                  <input
+                    value={quickAddForm.maidenSurname}
+                    onChange={(event) =>
+                      setQuickAddForm((current) => ({ ...current, maidenSurname: event.target.value }))
+                    }
+                  />
+                </label>
+              )}
+              <label>
+                Date of birth
+                <input
+                  type="date"
+                  value={quickAddForm.dateOfBirth}
+                  onChange={(event) => setQuickAddForm((current) => ({ ...current, dateOfBirth: event.target.value }))}
+                />
+              </label>
+              <label>
+                Estimated birth year
+                <input
+                  type="number"
+                  min="1700"
+                  max="2100"
+                  value={quickAddForm.dateOfBirthYearEstimate}
+                  onChange={(event) =>
+                    setQuickAddForm((current) => ({ ...current, dateOfBirthYearEstimate: event.target.value }))
+                  }
+                />
+              </label>
+              <label>
+                Status
+                <select
+                  value={quickAddForm.deceased ? 'deceased' : 'alive'}
+                  onChange={(event) =>
+                    setQuickAddForm((current) => ({
+                      ...current,
+                      deceased: event.target.value === 'deceased',
+                      dateOfDeath: event.target.value === 'deceased' ? current.dateOfDeath : '',
+                    }))
+                  }
+                >
+                  <option value="alive">Alive</option>
+                  <option value="deceased">Deceased</option>
+                </select>
+              </label>
+              <label>
+                Date of death
+                <input
+                  type="date"
+                  value={quickAddForm.dateOfDeath}
+                  disabled={!quickAddForm.deceased}
+                  onChange={(event) => setQuickAddForm((current) => ({ ...current, dateOfDeath: event.target.value }))}
+                />
+              </label>
+              <label>
+                Phone number (optional)
+                <input
+                  type="tel"
+                  value={quickAddForm.phone}
+                  onChange={(event) => setQuickAddForm((current) => ({ ...current, phone: event.target.value }))}
+                />
+              </label>
+              <label>
+                Email (optional)
+                <input
+                  type="email"
+                  value={quickAddForm.email}
+                  onChange={(event) => setQuickAddForm((current) => ({ ...current, email: event.target.value }))}
+                />
+              </label>
+              <label className="full-width">
+                Notes
+                <textarea
+                  value={quickAddForm.notes}
+                  onChange={(event) => setQuickAddForm((current) => ({ ...current, notes: event.target.value }))}
+                  rows={3}
+                />
+              </label>
+              <button type="submit" className="btn-primary full-width">
+                Add and link person
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {showEditPersonModal && editPersonForm && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            setShowEditPersonModal(false)
+            setEditPersonForm(null)
+          }}
+          role="presentation"
+        >
+          <div className="modal-card" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="modal-head">
+              <h3>Edit Person</h3>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  setShowEditPersonModal(false)
+                  setEditPersonForm(null)
+                }}
+              >
+                Close
+              </button>
+            </div>
+            <form className="grid-form modal-form" onSubmit={submitEditPerson}>
+              <label>
+                First name *
+                <input
+                  value={editPersonForm.firstName}
+                  onChange={(event) => setEditPersonForm((current) => ({ ...current, firstName: event.target.value }))}
+                  required
+                />
+              </label>
+              <label>
+                Surname *
+                <input
+                  value={editPersonForm.surname}
+                  onChange={(event) => setEditPersonForm((current) => ({ ...current, surname: event.target.value }))}
+                  required
+                />
+              </label>
+              <label>
+                Gender
+                <select
+                  value={editPersonForm.gender}
+                  onChange={(event) => setEditPersonForm((current) => ({ ...current, gender: event.target.value }))}
+                >
+                  <option value="">Select gender</option>
+                  <option value="female">Female</option>
+                  <option value="male">Male</option>
+                </select>
+              </label>
+              <label>
+                Maiden surname
+                <input
+                  value={editPersonForm.maidenSurname}
+                  onChange={(event) =>
+                    setEditPersonForm((current) => ({ ...current, maidenSurname: event.target.value }))
+                  }
+                />
+              </label>
+              <label>
+                Date of birth
+                <input
+                  type="date"
+                  value={editPersonForm.dateOfBirth}
+                  onChange={(event) => setEditPersonForm((current) => ({ ...current, dateOfBirth: event.target.value }))}
+                />
+              </label>
+              <label>
+                Status
+                <select
+                  value={editPersonForm.deceased ? 'deceased' : 'alive'}
+                  onChange={(event) =>
+                    setEditPersonForm((current) => ({
+                      ...current,
+                      deceased: event.target.value === 'deceased',
+                      dateOfDeath: event.target.value === 'deceased' ? current.dateOfDeath : '',
+                    }))
+                  }
+                >
+                  <option value="alive">Alive</option>
+                  <option value="deceased">Deceased</option>
+                </select>
+              </label>
+              <label>
+                Date of death
+                <input
+                  type="date"
+                  value={editPersonForm.dateOfDeath}
+                  disabled={!editPersonForm.deceased}
+                  onChange={(event) => setEditPersonForm((current) => ({ ...current, dateOfDeath: event.target.value }))}
+                />
+              </label>
+              <label>
+                Estimated birth year
+                <input
+                  type="number"
+                  min="1700"
+                  max="2100"
+                  value={editPersonForm.dateOfBirthYearEstimate}
+                  onChange={(event) =>
+                    setEditPersonForm((current) => ({ ...current, dateOfBirthYearEstimate: event.target.value }))
+                  }
+                />
+              </label>
+              <label>
+                Email (optional)
+                <input
+                  type="email"
+                  value={editPersonForm.email}
+                  onChange={(event) => setEditPersonForm((current) => ({ ...current, email: event.target.value }))}
+                />
+              </label>
+              <label>
+                Phone
+                <input
+                  value={editPersonForm.phone}
+                  onChange={(event) => setEditPersonForm((current) => ({ ...current, phone: event.target.value }))}
+                />
+              </label>
+              <label className="full-width">
+                Address
+                <input
+                  value={editPersonForm.address}
+                  onChange={(event) => setEditPersonForm((current) => ({ ...current, address: event.target.value }))}
+                />
+              </label>
+              <label className="full-width">
+                Notes
+                <textarea
+                  value={editPersonForm.notes}
+                  onChange={(event) => setEditPersonForm((current) => ({ ...current, notes: event.target.value }))}
+                  rows={3}
+                />
+              </label>
+              <button type="submit" className="btn-primary full-width">
+                Save changes
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {deleteCandidate && (
+        <div className="modal-backdrop" onClick={() => setDeleteCandidateId('')} role="presentation">
+          <div className="modal-card confirm-modal" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="modal-head">
+              <h3>Delete card?</h3>
+            </div>
+            <p>
+              Are you sure you want to delete {fullName(deleteCandidate)}? This will remove the card and
+              its relationships.
+            </p>
+            <div className="actions">
+              <button type="button" className="btn-ghost" onClick={() => setDeleteCandidateId('')}>
+                Cancel
+              </button>
+              <button type="button" className="btn-primary btn-danger" onClick={() => deletePerson(deleteCandidate.id)}>
+                Delete card
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showPartnerModal && (
+        <div className="modal-backdrop" onClick={() => setShowPartnerModal(false)} role="presentation">
+          <div className="modal-card" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
+            <div className="modal-head">
+              <h3>Connect Partners</h3>
+              <button type="button" className="btn-ghost" onClick={() => setShowPartnerModal(false)}>
+                Close
+              </button>
+            </div>
+            <form className="grid-form modal-form" onSubmit={submitPartnerConnection}>
+              <label>
+                Partner 1
+                <select
+                  value={partnerForm.partnerOneId}
+                  onChange={(event) => setPartnerForm((current) => ({ ...current, partnerOneId: event.target.value }))}
+                >
+                  <option value="">Select person</option>
+                  {people.map((person) => (
+                    <option key={person.id} value={person.id}>
+                      {fullName(person)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Partner 2
+                <select
+                  value={partnerForm.partnerTwoId}
+                  onChange={(event) => setPartnerForm((current) => ({ ...current, partnerTwoId: event.target.value }))}
+                >
+                  <option value="">Select person</option>
+                  {people.map((person) => (
+                    <option key={person.id} value={person.id}>
+                      {fullName(person)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Relationship
+                <select
+                  value={partnerForm.relationshipMode}
+                  onChange={(event) =>
+                    setPartnerForm((current) => ({ ...current, relationshipMode: event.target.value }))
+                  }
+                >
+                  <option value="married">Married</option>
+                  <option value="partner">Partnered</option>
+                </select>
+              </label>
+              <button type="submit" className="btn-primary full-width">
+                Connect partners
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'events' && (
+        <section className="panel split">
+          <article>
+            <h2>Add Life Event</h2>
+            <form className="grid-form" onSubmit={submitEvent}>
+              <label>
+                Person
+                <select
+                  value={eventForm.personId}
+                  onChange={(event) => setEventForm((current) => ({ ...current, personId: event.target.value }))}
+                >
+                  <option value="">Select person</option>
+                  {people.map((person) => (
+                    <option key={person.id} value={person.id}>
+                      {fullName(person)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Event type
+                <select
+                  value={eventForm.eventType}
+                  onChange={(event) => setEventForm((current) => ({ ...current, eventType: event.target.value }))}
+                >
+                  <option value="infant_added">Infant added</option>
+                  <option value="marriage">Marriage</option>
+                  <option value="deceased">Death announcement</option>
+                  <option value="funeral">Funeral notice</option>
+                  <option value="matric_completed">Matric completed</option>
+                  <option value="qualification_obtained">Qualification obtained</option>
+                  <option value="new_business">New business</option>
+                  <option value="new_job">New job</option>
+                  <option value="xhosa_initiation">Xhosa initiation milestone</option>
+                </select>
+              </label>
+              <label>
+                Title
+                <input
+                  value={eventForm.title}
+                  onChange={(event) => setEventForm((current) => ({ ...current, title: event.target.value }))}
+                />
+              </label>
+              <label>
+                Event date
+                <input
+                  type="date"
+                  value={eventForm.eventDate}
+                  onChange={(event) => setEventForm((current) => ({ ...current, eventDate: event.target.value }))}
+                />
+              </label>
+              <label>
+                Visibility
+                <select
+                  value={eventForm.visibilityLevel}
+                  onChange={(event) => setEventForm((current) => ({ ...current, visibilityLevel: event.target.value }))}
+                >
+                  <option value="whole_tree">Whole family tree</option>
+                  <option value="admins_only">Owner only</option>
+                  <option value="selected_recipients">Selected recipients</option>
+                </select>
+              </label>
+              <label className="full-width">
+                Description
+                <textarea
+                  rows={3}
+                  value={eventForm.description}
+                  onChange={(event) => setEventForm((current) => ({ ...current, description: event.target.value }))}
+                />
+              </label>
+              <button type="submit" className="btn-primary full-width">
+                Publish event
+              </button>
+            </form>
+          </article>
+
+          <article>
+            <h2>Published Events</h2>
+            <div className="stack">
+              {lifeEvents.length === 0 ? (
+                <p className="muted">No events yet.</p>
+              ) : (
+                lifeEvents
+                  .slice()
+                  .reverse()
+                  .map((lifeEvent) => (
+                    <div className="queue-card" key={lifeEvent.id}>
+                      <h3>{lifeEvent.title}</h3>
+                      <p>
+                        {lifeEvent.eventType} on {lifeEvent.eventDate}
+                      </p>
+                      <p>{lifeEvent.description || 'No description provided.'}</p>
+                    </div>
+                  ))
+              )}
+            </div>
+          </article>
+        </section>
+      )}
+
+      {activeTab === 'clan' && (
+        <section className="panel split">
+          <article>
+            <h2>Add Clan Name</h2>
+            <form className="grid-form" onSubmit={submitClanName}>
+              <label>
+                Surname
+                <input
+                  value={clanForm.surname}
+                  onChange={(event) => setClanForm((current) => ({ ...current, surname: event.target.value }))}
+                />
+              </label>
+              <label>
+                Clan name
+                <input
+                  value={clanForm.clanName}
+                  onChange={(event) => setClanForm((current) => ({ ...current, clanName: event.target.value }))}
+                />
+              </label>
+              <label>
+                Language
+                <select
+                  value={clanForm.language}
+                  onChange={(event) => setClanForm((current) => ({ ...current, language: event.target.value }))}
+                >
+                  <option value="isiXhosa">isiXhosa</option>
+                  <option value="isiZulu">isiZulu</option>
+                  <option value="English">English</option>
+                </select>
+              </label>
+              <label className="full-width">
+                Description
+                <textarea
+                  rows={3}
+                  value={clanForm.description}
+                  onChange={(event) => setClanForm((current) => ({ ...current, description: event.target.value }))}
+                />
+              </label>
+              <label className="full-width">
+                Origin story
+                <textarea
+                  rows={3}
+                  value={clanForm.originStory}
+                  onChange={(event) => setClanForm((current) => ({ ...current, originStory: event.target.value }))}
+                />
+              </label>
+              <button type="submit" className="btn-primary full-width">
+                Publish clan name
+              </button>
+            </form>
+          </article>
+          <article>
+            <h2>Clan Names by Surname</h2>
+            <div className="stack">
+              {Object.keys(clanBySurname).length === 0 ? (
+                <p className="muted">No clan names yet.</p>
+              ) : (
+                Object.entries(clanBySurname).map(([surname, entries]) => (
+                  <div className="queue-card" key={surname}>
+                    <h3>{surname}</h3>
+                    {entries.map((entry) => (
+                      <p key={entry.id}>
+                        {entry.clanName} ({entry.language})
+                      </p>
+                    ))}
+                  </div>
+                ))
+              )}
+            </div>
+          </article>
+        </section>
+      )}
+
+      {activeTab === 'invitations' && (
+        <section className="panel split">
+          <article>
+            <h2>Invite by Email</h2>
+            <form className="grid-form" onSubmit={submitInvitation}>
+              <label>
+                Person
+                <select
+                  value={inviteForm.personId}
+                  onChange={(event) => setInviteForm((current) => ({ ...current, personId: event.target.value }))}
+                >
+                  <option value="">Select person</option>
+                  {people.map((person) => (
+                    <option value={person.id} key={person.id}>
+                      {fullName(person)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Email
+                <input
+                  type="email"
+                  value={inviteForm.email}
+                  onChange={(event) => setInviteForm((current) => ({ ...current, email: event.target.value }))}
+                />
+              </label>
+              <button type="submit" className="btn-primary full-width">
+                Send invitation
+              </button>
+            </form>
+
+            <h3>Cross-Tree Links</h3>
+            <form className="grid-form" onSubmit={submitTreeLinkRequest}>
+              <label>
+                Person
+                <select
+                  value={treeLinkForm.personId}
+                  onChange={(event) => setTreeLinkForm((current) => ({ ...current, personId: event.target.value }))}
+                >
+                  <option value="">Select person</option>
+                  {people.map((person) => (
+                    <option value={person.id} key={person.id}>
+                      {fullName(person)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Linked tree name
+                <input
+                  value={treeLinkForm.linkedTreeName}
+                  onChange={(event) => setTreeLinkForm((current) => ({ ...current, linkedTreeName: event.target.value }))}
+                />
+              </label>
+              <label>
+                Link type
+                <select
+                  value={treeLinkForm.requestType}
+                  onChange={(event) => setTreeLinkForm((current) => ({ ...current, requestType: event.target.value }))}
+                >
+                  <option value="marriage">Marriage link</option>
+                  <option value="maiden_family">Maiden family link</option>
+                </select>
+              </label>
+              <button type="submit" className="btn-primary full-width">
+                Add link
+              </button>
+            </form>
+          </article>
+
+          <article>
+            <h2>Invitations</h2>
+            <div className="stack">
+              {invitations.map((invite) => {
+                const expired = isExpired(invite.expiresAt)
+                const person = peopleById[invite.personId]
+                return (
+                  <div className="queue-card" key={invite.id}>
+                    <h3>{person ? fullName(person) : 'Unknown person'}</h3>
+                    <p>{invite.email}</p>
+                    <p>
+                      Status: {expired && isPendingStatus(invite.status) ? 'expired' : invite.status} | Expires:{' '}
+                      {new Date(invite.expiresAt).toLocaleDateString()}
+                    </p>
+                    {invite.status === 'pending' && !expired && (
+                      <button type="button" className="btn-primary" onClick={() => acceptInvitation(invite.id)}>
+                        Simulate accept invitation
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+
+            <h2>Profile Photos</h2>
+            <form className="grid-form" onSubmit={submitPhoto}>
+              <label>
+                Person
+                <select
+                  value={photoForm.personId}
+                  onChange={(event) => setPhotoForm((current) => ({ ...current, personId: event.target.value }))}
+                >
+                  <option value="">Select person</option>
+                  {people.map((person) => (
+                    <option value={person.id} key={person.id}>
+                      {fullName(person)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Photo URL (jpg, jpeg, png, webp)
+                <input
+                  placeholder="https://"
+                  value={photoForm.sourceUrl}
+                  onChange={(event) => setPhotoForm((current) => ({ ...current, sourceUrl: event.target.value }))}
+                />
+              </label>
+              <button type="submit" className="btn-primary full-width">
+                Add photo
+              </button>
+            </form>
+
+            <div className="stack">
+              {photos
+                .filter((photo) => photo.status === 'approved')
+                .slice(-5)
+                .map((photo) => (
+                  <div className="queue-card" key={photo.id}>
+                    <p>
+                      Photo {photo.id} for {fullName(peopleById[photo.personId])}
+                    </p>
+                    <button type="button" className="btn-ghost" onClick={() => removeApprovedPhoto(photo.id)}>
+                      Remove photo
+                    </button>
+                  </div>
+                ))}
+            </div>
+          </article>
+        </section>
+      )}
+
+      {activeTab === 'settings' && (
+        <section className="panel split">
+          <article>
+            <h2>Birthday Reminder Settings</h2>
+            <div className="stack">
+              {birthdayReminders.length === 0 ? (
+                <p className="muted">No upcoming birthdays in reminder window.</p>
+              ) : (
+                birthdayReminders.map(({ person, birthday }) => {
+                  const age = calculateAge(person.dateOfBirth, '', person.dateOfBirthYearEstimate)
+                  return (
+                    <div className="queue-card" key={person.id}>
+                      <p>
+                        {fullName(person)} in {birthday.inDays} days ({birthday.date})
+                      </p>
+                      <p>
+                        {notificationPreferences.showAgeOnBirthday && age !== null
+                          ? `Age shown: turning ${age + 1}`
+                          : 'Age hidden by preference'}
+                      </p>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+
+            <label>
+              Reminder window (days)
+              <input
+                type="number"
+                min="1"
+                max="30"
+                value={notificationPreferences.remindersWindowDays}
+                onChange={(event) =>
+                  setNotificationPreferences((current) => ({
+                    ...current,
+                    remindersWindowDays: Number(event.target.value),
+                  }))
+                }
+              />
+            </label>
+            <label>
+              Send time
+              <input
+                type="time"
+                value={notificationPreferences.sendTime}
+                onChange={(event) =>
+                  setNotificationPreferences((current) => ({
+                    ...current,
+                    sendTime: event.target.value,
+                  }))
+                }
+              />
+            </label>
+            <label>
+              Show age in birthday reminders
+              <select
+                value={notificationPreferences.showAgeOnBirthday ? 'yes' : 'no'}
+                onChange={(event) =>
+                  setNotificationPreferences((current) => ({
+                    ...current,
+                    showAgeOnBirthday: event.target.value === 'yes',
+                  }))
+                }
+              >
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+              </select>
+            </label>
+          </article>
+
+          <article>
+            <h2>Audit Log</h2>
+            <div className="stack">
+              {auditLog.length === 0 ? (
+                <p className="muted">Audit log is empty.</p>
+              ) : (
+                auditLog
+                  .slice()
+                  .reverse()
+                  .map((entry) => (
+                    <div className="queue-card" key={entry.id}>
+                      <h3>{entry.action}</h3>
+                      <p>{entry.details}</p>
+                      <p>
+                        By {entry.actorName} at {new Date(entry.occurredAt).toLocaleString()}
+                      </p>
+                    </div>
+                  ))
+              )}
+            </div>
+
+            <h2>Notification Log</h2>
+            <div className="stack">
+              {notificationLog.length === 0 ? (
+                <p className="muted">No notifications dispatched yet.</p>
+              ) : (
+                notificationLog
+                  .slice()
+                  .reverse()
+                  .map((entry) => (
+                    <div className="queue-card" key={entry.id}>
+                      <h3>{entry.summary}</h3>
+                      <p>
+                        {entry.eventType} via {entry.deliveredChannels.join(', ')}
+                      </p>
+                      <p>Sent {new Date(entry.sentAt).toLocaleString()}</p>
+                    </div>
+                  ))
+              )}
+            </div>
+
+            <h2>Upcoming Sample Notices</h2>
+            <div className="queue-card">
+              <p>Infant reminder example date: {iso(2)}</p>
+              <p>Marriage reminder example date: {iso(14)}</p>
+              <p>Funeral notices still require a date and respectful wording.</p>
+              <p>Linked trees added: {treeLinkRequests.length}</p>
+            </div>
+          </article>
+        </section>
+      )}
+    </main>
+  )
+}
+
+export default App
