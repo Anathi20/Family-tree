@@ -9,7 +9,7 @@ const app = express()
 const port = process.env.PORT || 4000
 const googleClientId = process.env.GOOGLE_CLIENT_ID || ''
 
-const allowedOrigins = [
+const defaultLocalOrigins = [
   'http://localhost:5173',
   'http://127.0.0.1:5173',
   'http://localhost:5174',
@@ -18,12 +18,18 @@ const allowedOrigins = [
   'http://127.0.0.1:4173',
 ]
 
+// ALLOWED_ORIGINS can be a comma-separated list (e.g. https://app.vercel.app,https://staging.example)
+// or a single '*' to allow all origins (not recommended for production).
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+  ? process.env.ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean)
+  : defaultLocalOrigins
+
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
-        return callback(null, true)
-      }
+      if (!origin) return callback(null, true)
+      if (allowedOrigins.includes('*')) return callback(null, true)
+      if (allowedOrigins.includes(origin)) return callback(null, true)
       return callback(new Error(`CORS origin not allowed: ${origin}`))
     },
     credentials: true,
