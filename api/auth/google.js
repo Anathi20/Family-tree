@@ -1,4 +1,4 @@
-import { getUserByUsername, createUser, upsertUserData, hashPassword, generateToken } from '../../../server/db.js'
+import { getUserByUsername, createUser, upsertUserData, hashPassword, generateToken } from '../server/db.js'
 
 const googleClientId = process.env.GOOGLE_CLIENT_ID || ''
 

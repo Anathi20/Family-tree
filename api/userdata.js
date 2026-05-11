@@ -1,4 +1,4 @@
-import { getUserData, upsertUserData, getUserByToken } from '../server/db.js'
+import { getUserData, upsertUserData, getUserByToken } from './server/db.js'
 
 function getBearerToken(req) {
   const header = req.headers.authorization || ''

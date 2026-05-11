@@ -1,4 +1,4 @@
-import { createUser, getUserByUsername, upsertUserData, hashPassword, generateToken } from '../../../server/db.js'
+import { createUser, getUserByUsername, upsertUserData, hashPassword, generateToken } from '../server/db.js'
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
