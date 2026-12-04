@@ -26,7 +26,7 @@ async function request(path, options = {}) {
       }
     }
     if (!response.ok) {
-      return { error: data?.error || `Request failed (${response.status})` }
+      return { error: data?.error || `Request failed (${response.status})`, status: response.status }
     }
     return data
   } catch (error) {
@@ -46,8 +46,12 @@ export async function getUserData() {
   return request('/userdata')
 }
 
-export async function saveUserData(data) {
-  return request('/userdata', { method: 'POST', body: data })
+export async function saveUserData(data, revision) {
+  return request('/userdata', { method: 'POST', body: { data, revision } })
+}
+
+export async function logout() {
+  return request('/auth/logout', { method: 'POST' })
 }
 
 export function setAuthToken(token) {
