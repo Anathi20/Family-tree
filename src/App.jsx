@@ -733,15 +733,10 @@ function App() {
 
   useEffect(() => {
     function getRelativeRect(element, ancestor) {
-      let left = 0
-      let top = 0
-      let current = element
-      while (current && current !== ancestor) {
-        left += current.offsetLeft
-        top += current.offsetTop
-        current = current.offsetParent
-      }
-      return { left, top, width: element.offsetWidth, height: element.offsetHeight }
+      const rect = element.getBoundingClientRect()
+      const origin = ancestor.getBoundingClientRect()
+      const scale = treeZoom || 1
+      return { left: (rect.left - origin.left) / scale, top: (rect.top - origin.top) / scale, width: rect.width / scale, height: rect.height / scale }
     }
 
     function updateConnectorLines() {
@@ -766,6 +761,8 @@ function App() {
 
           const parentRect = getRelativeRect(parentNode, canvas)
           const childRect = getRelativeRect(childNode, canvas)
+          // Legacy contradictory edges stay editable but must not draw through upstream cards.
+          if (childRect.top <= parentRect.top) return null
           return {
             relationship,
             parentCenterX: parentRect.left + parentRect.width / 2,
@@ -789,6 +786,7 @@ function App() {
           const personBCenterX = personBRect.left + personBRect.width / 2
           const personABottomY = personARect.top + personARect.height
           const personBBottomY = personBRect.top + personBRect.height
+          if (Math.abs(personARect.top - personBRect.top) > 25) return null
           const coupleLineY = Math.max(personABottomY, personBBottomY) + 10
 
           return {
@@ -829,7 +827,7 @@ function App() {
           for (let j = i + 1; j < entries.length; j += 1) {
             const first = entries[i]
             const second = entries[j]
-            if (spousePairs.has(spouseKey(first.relationship.parentId, second.relationship.parentId))) {
+            if (first.relationship.mode === second.relationship.mode && (first.relationship.mode || 'biological') === 'biological' && spousePairs.has(spouseKey(first.relationship.parentId, second.relationship.parentId))) {
               couplePair = [first, second]
               break
             }
@@ -889,7 +887,7 @@ function App() {
 
         const minChildY = Math.min(...uniqueChildren.map((child) => child.childY))
         const laneOffset = coupleLaneOffset.get(group) || 0
-        const siblingBarY = Math.max(group.spouseEntry.lineY + 16, minChildY - 18) + laneOffset
+        const siblingBarY = Math.max(group.spouseEntry.lineY + 6, Math.min(minChildY - 8, (group.spouseEntry.lineY + minChildY) / 2 + laneOffset))
         const firstChildX = uniqueChildren[0].childX
         const lastChildX = uniqueChildren[uniqueChildren.length - 1].childX
         const barStartX = Math.min(firstChildX, group.spouseEntry.midX)
@@ -934,10 +932,10 @@ function App() {
       const singleParentLines = renderedParentRelationships
         .filter((entry) => !consumedParentRelationshipIds.has(entry.relationship.id))
         .map((entry) => {
-          const midY = entry.parentBottomY + Math.max(18, (entry.childY - entry.parentBottomY) * 0.35)
+          const midY = entry.parentBottomY + (entry.childY - entry.parentBottomY) * 0.5
           return {
             id: entry.relationship.id,
-            kind: 'parent',
+            kind: entry.relationship.mode === 'adoptive' || entry.relationship.mode === 'step' ? 'non-biological' : 'parent',
             d: `M ${entry.parentCenterX} ${entry.parentBottomY} L ${entry.parentCenterX} ${midY} L ${entry.childX} ${midY} L ${entry.childX} ${entry.childY}`,
           }
         })
@@ -972,23 +970,22 @@ function App() {
       })
     }
 
-    const animationFrameIds = []
+    let animationFrameId = 0
     const scheduleConnectorUpdate = () => {
-      const primaryFrameId = requestAnimationFrame(() => {
-        updateConnectorLines()
-        const secondaryFrameId = requestAnimationFrame(updateConnectorLines)
-        animationFrameIds.push(secondaryFrameId)
-      })
-      animationFrameIds.push(primaryFrameId)
+      if (animationFrameId) cancelAnimationFrame(animationFrameId)
+      animationFrameId = requestAnimationFrame(() => { animationFrameId = 0; updateConnectorLines() })
     }
 
     scheduleConnectorUpdate()
     const canvas = treeCanvasRef.current
     const resizeObserver = canvas && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleConnectorUpdate) : null
-    resizeObserver?.observe(canvas)
+    if (canvas) {
+      resizeObserver?.observe(canvas)
+      canvas.querySelectorAll('[data-person-id]').forEach(node => resizeObserver?.observe(node))
+    }
     window.addEventListener('resize', scheduleConnectorUpdate)
     return () => {
-      animationFrameIds.forEach((frameId) => cancelAnimationFrame(frameId))
+      if (animationFrameId) cancelAnimationFrame(animationFrameId)
       resizeObserver?.disconnect()
       window.removeEventListener('resize', scheduleConnectorUpdate)
     }
@@ -2201,7 +2198,7 @@ function App() {
                     <path
                       key={line.id}
                       d={line.d}
-                      className={line.kind === 'spouse' ? 'connector-path connector-path-spouse' : 'connector-path'}
+                      className={['connector-path', line.kind === 'spouse' ? 'connector-path-spouse' : '', line.kind === 'non-biological' ? 'connector-path-non-biological' : ''].filter(Boolean).join(' ')}
                     />
                   ))}
                 </svg>
