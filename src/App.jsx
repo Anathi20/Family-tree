@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import './App.css'
 import { buildGenerations, groupGenerationPeople, validateRelationshipChanges, possibleDuplicates } from './treeEngine.js'
 import { emptyTreeData, migrateAccountData, withActiveTree } from './treeData.js'
@@ -282,6 +283,9 @@ function App() {
 
   const [activeTab, setActiveTab] = useState('overview')
   const [accountMenuOpen, setAccountMenuOpen] = useState(false)
+  const accountMenuRef = useRef(null)
+  const navigationTransitionRef = useRef(null)
+  const navigationSequenceRef = useRef(0)
   const [memberQuery, setMemberQuery] = useState('')
   const [selectedPersonId, setSelectedPersonId] = useState('')
   const [treeZoom, setTreeZoom] = useState(1)
@@ -297,6 +301,7 @@ function App() {
   const [deleteCandidateId, setDeleteCandidateId] = useState('')
   const treeCanvasRef = useRef(null)
   const treeScrollRef = useRef(null)
+  const zoomAnchorRef = useRef(null)
   const panRef = useRef(null)
   const [isPanning, setIsPanning] = useState(false)
   const [focusRequest, setFocusRequest] = useState(null)
@@ -470,6 +475,10 @@ function App() {
   }
 
   function clearTreeWorkspace(surname = '') {
+    navigationSequenceRef.current += 1
+    navigationTransitionRef.current?.skipTransition()
+    setAccountMenuOpen(false)
+    zoomAnchorRef.current = null
     setHistoryStack([])
     setCollapsed({})
     setSearch('')
@@ -587,7 +596,8 @@ function App() {
     setHistoryStack([])
     setCollapsed({})
     setSearch('')
-    setActiveTab('tree')
+    setActiveTab('overview')
+    setAccountMenuOpen(false)
     setShowAddPersonModal(false)
     setShowQuickAddModal(false)
     setShowEditPersonModal(false)
@@ -1077,6 +1087,103 @@ function App() {
     })
   }
 
+  function prefersReducedMotion() {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  }
+
+  // Use the browser's native snapshot crossfade when available. The fallback
+  // commits immediately; CSS supplies a lightweight entrance instead.
+  function navigateTo(nextTab, personId = '') {
+    const sequence = ++navigationSequenceRef.current
+    navigationTransitionRef.current?.skipTransition()
+    const changedPage = activeTab !== nextTab
+    const update = () => {
+      if (sequence !== navigationSequenceRef.current) return
+      setActiveTab(nextTab)
+      setAccountMenuOpen(false)
+      if (changedPage) setFeedback('')
+      if (personId) focusPerson(personId)
+    }
+    if (!changedPage) { update(); return }
+    const commit = () => {
+      if (sequence !== navigationSequenceRef.current) return
+      flushSync(update)
+      window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
+    }
+    if (typeof document.startViewTransition !== 'function' || prefersReducedMotion()) {
+      commit()
+      return
+    }
+    let transition
+    try {
+      transition = document.startViewTransition(commit)
+    } catch {
+      commit()
+      return
+    }
+    navigationTransitionRef.current = transition
+    transition.ready.catch(() => {})
+    transition.finished.catch(() => {}).finally(() => {
+      if (navigationTransitionRef.current === transition) navigationTransitionRef.current = null
+    })
+  }
+
+  useEffect(() => {
+    if (!accountMenuOpen) return
+    function dismissOutside(event) {
+      if (!accountMenuRef.current?.contains(event.target)) setAccountMenuOpen(false)
+    }
+    function dismissWithEscape(event) {
+      if (event.key !== 'Escape') return
+      setAccountMenuOpen(false)
+      accountMenuRef.current?.querySelector('button')?.focus()
+    }
+    document.addEventListener('pointerdown', dismissOutside)
+    document.addEventListener('keydown', dismissWithEscape)
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside)
+      document.removeEventListener('keydown', dismissWithEscape)
+    }
+  }, [accountMenuOpen])
+
+  const modalOpen = Boolean(currentUser && !showTreeChooser && activeTreeId && (showAddPersonModal || showQuickAddModal || (showEditPersonModal && editPersonForm) || showPartnerModal || deleteCandidateId))
+  useEffect(() => {
+    if (!modalOpen) return
+    const previousFocus = document.activeElement
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const dialog = () => Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"]')).at(-1)
+    const frame = requestAnimationFrame(() => {
+      const el = dialog()
+      el?.querySelector('input:not([type="hidden"]), select, textarea, button')?.focus({ preventScroll: true })
+    })
+    function handleKeys(event) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setShowAddPersonModal(false)
+        setShowQuickAddModal(false)
+        setShowEditPersonModal(false)
+        setEditPersonForm(null)
+        setShowPartnerModal(false)
+        setDeleteCandidateId('')
+        return
+      }
+      if (event.key !== 'Tab') return
+      const items = Array.from(dialog()?.querySelectorAll('button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex="0"]') || []).filter(el => el.getClientRects().length && el.tabIndex >= 0)
+      if (!items.length) { event.preventDefault(); return }
+      const first = items[0], last = items.at(-1)
+      if (event.shiftKey && (document.activeElement === first || !dialog()?.contains(document.activeElement))) { event.preventDefault(); last.focus() }
+      else if (!event.shiftKey && (document.activeElement === last || !dialog()?.contains(document.activeElement))) { event.preventDefault(); first.focus() }
+    }
+    document.addEventListener('keydown', handleKeys)
+    return () => {
+      cancelAnimationFrame(frame)
+      document.removeEventListener('keydown', handleKeys)
+      document.body.style.overflow = previousOverflow
+      if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true })
+    }
+  }, [modalOpen])
+
   function focusPerson(personId) {
     if (!peopleById[personId]) return
     setHiddenCards(current => ({ ...current, [personId]: false }))
@@ -1092,20 +1199,48 @@ function App() {
       const viewport = treeScrollRef.current
       if (!node || !viewport) return
       const n = node.getBoundingClientRect(), v = viewport.getBoundingClientRect()
-      viewport.scrollTo({ left: viewport.scrollLeft + n.left - v.left - (v.width - n.width) / 2, top: viewport.scrollTop + n.top - v.top - (v.height - n.height) / 2, behavior: 'smooth' })
+      viewport.scrollTo({ left: viewport.scrollLeft + n.left - v.left - (v.width - n.width) / 2, top: viewport.scrollTop + n.top - v.top - (v.height - n.height) / 2, behavior: prefersReducedMotion() ? 'instant' : 'smooth' })
     })
     return () => cancelAnimationFrame(frame)
-  }, [focusRequest])
+  }, [focusRequest, activeTab])
 
-  function adjustZoom(value) {
-    setTreeZoom(Math.max(0.25, Math.min(2, Math.round(value * 100) / 100)))
+  function adjustZoom(value, resetPosition = false) {
+    const next = Math.max(0.25, Math.min(2, Math.round(value * 100) / 100))
+    const viewport = treeScrollRef.current, canvas = treeCanvasRef.current
+    if (next === treeZoom) {
+      if (resetPosition && viewport) viewport.scrollTo({ left: 0, top: 0, behavior: 'instant' })
+      return
+    }
+    if (viewport && canvas) {
+      const v = viewport.getBoundingClientRect(), c = canvas.getBoundingClientRect()
+      zoomAnchorRef.current = resetPosition ? { reset: true } : {
+        x: (v.left + v.width / 2 - c.left) / treeZoom,
+        y: (v.top + v.height / 2 - c.top) / treeZoom,
+      }
+    }
+    setTreeZoom(next)
   }
+
+  // Keep the centre of the canvas anchored before the browser paints the zoom.
+  // Avoid CSS zoom tweens that would put the connector geometry out of sync.
+  useLayoutEffect(() => {
+    const anchor = zoomAnchorRef.current
+    zoomAnchorRef.current = null
+    const viewport = treeScrollRef.current, canvas = treeCanvasRef.current
+    if (!anchor || !viewport || !canvas) return
+    if (anchor.reset) { viewport.scrollTo({ left: 0, top: 0, behavior: 'instant' }); return }
+    const v = viewport.getBoundingClientRect(), c = canvas.getBoundingClientRect()
+    viewport.scrollTo({
+      left: viewport.scrollLeft + c.left + anchor.x * treeZoom - v.left - v.width / 2,
+      top: viewport.scrollTop + c.top + anchor.y * treeZoom - v.top - v.height / 2,
+      behavior: 'instant',
+    })
+  }, [treeZoom])
 
   function fitTree() {
     const viewport = treeScrollRef.current, canvas = treeCanvasRef.current
     if (!viewport || !canvas) return
-    adjustZoom(Math.min((viewport.clientWidth - 24) / Math.max(canvas.offsetWidth, 1), (viewport.clientHeight - 24) / Math.max(canvas.offsetHeight, 1), 1))
-    viewport.scrollTo({ left: 0, top: 0 })
+    adjustZoom(Math.min((viewport.clientWidth - 24) / Math.max(canvas.offsetWidth, 1), (viewport.clientHeight - 24) / Math.max(canvas.offsetHeight, 1), 1), true)
   }
 
   function beginPan(event) {
@@ -1941,14 +2076,14 @@ function App() {
               <div className="auth-head">
                 <div>
                   <p className="eyebrow">{authMode === 'login' ? 'Sign in' : 'Register'}</p>
-                  <h2>{authMode === 'login' ? 'Welcome back.' : 'Begin your archive.'}</h2>
+                  <h2 key={authMode}>{authMode === 'login' ? 'Welcome back.' : 'Begin your archive.'}</h2>
                   <p className="auth-note">
                     {authMode === 'login'
                       ? 'Enter your account details to continue managing your tree.'
                       : 'Create a secure account to save your family tree data.'}
                   </p>
                 </div>
-                <div className="auth-toggle">
+                <div className={'auth-toggle ' + (authMode === 'register' ? 'is-register' : 'is-login')}>
                   <button
                     type="button"
                     className={authMode === 'login' ? 'auth-mode is-active' : 'auth-mode'}
@@ -2126,18 +2261,18 @@ function App() {
   return (
     <div className={'workspace-shell editorial-shell page-' + activeTab}>
       <header className="editorial-header">
-        <button className="editorial-wordmark" type="button" onClick={() => setActiveTab('overview')} aria-label="Ubani Ka Bani home"><HeritageMark/><span>Ubani Ka Bani<small>THE FAMILY ARCHIVE</small></span></button>
+        <button className="editorial-wordmark" type="button" onClick={() => navigateTo('overview')} aria-label="Ubani Ka Bani home"><HeritageMark/><span>Ubani Ka Bani<small>THE FAMILY ARCHIVE</small></span></button>
         <nav className="editorial-nav" aria-label="Main sections">
-          {tabs.filter(tab => !['settings','invitations'].includes(tab.id)).map(tab => <button key={tab.id} type="button" aria-current={activeTab === tab.id ? 'page' : undefined} className={activeTab === tab.id ? 'nav-link active' : 'nav-link'} onClick={() => {setActiveTab(tab.id);setFeedback('');setAccountMenuOpen(false)}}>{({overview:'Home',tree:'Family tree',members:'People',events:'Memories',clan:'Heritage'})[tab.id]}</button>)}
+          {tabs.filter(tab => !['settings','invitations'].includes(tab.id)).map(tab => <button key={tab.id} type="button" aria-current={activeTab === tab.id ? 'page' : undefined} className={activeTab === tab.id ? 'nav-link active' : 'nav-link'} onClick={() => navigateTo(tab.id)}>{({overview:'Home',tree:'Family tree',members:'People',events:'Memories',clan:'Heritage'})[tab.id]}</button>)}
         </nav>
-        <div className="editorial-account">
+        <div className="editorial-account" ref={accountMenuRef}>
           <button className="account-menu-trigger" type="button" aria-expanded={accountMenuOpen} aria-controls="family-account-menu" onClick={()=>setAccountMenuOpen(v=>!v)}><span className="account-avatar">{(currentUser?.fullName || 'U').split(/\s+/).slice(0,2).map(word=>word[0]).join('')}</span><span className="account-menu-name">{currentUser?.fullName || activeUser.fullName}</span><span aria-hidden="true">⌄</span></button>
-          {accountMenuOpen && <div className="editorial-account-menu" id="family-account-menu"><span className="eyebrow">CURRENT FAMILY</span><strong>{familyTree.name}</strong><button type="button" onClick={()=>{setAccountMenuOpen(false);setShowTreeChooser(true)}}>Switch family tree <span>↗</span></button><button type="button" onClick={()=>{setAccountMenuOpen(false);setActiveTab('invitations')}}>Family access <span>↗</span></button><button type="button" onClick={()=>{setAccountMenuOpen(false);setActiveTab('settings')}}>Settings <span>↗</span></button><button type="button" onClick={()=>{setAccountMenuOpen(false);signOut()}}>Sign out <span>↗</span></button></div>}
+          {accountMenuOpen && <div className="editorial-account-menu" id="family-account-menu"><span className="eyebrow">CURRENT FAMILY</span><strong>{familyTree.name}</strong><button type="button" onClick={()=>{setAccountMenuOpen(false);setShowTreeChooser(true)}}>Switch family tree <span>↗</span></button><button type="button" onClick={()=>navigateTo('invitations')}>Family access <span>↗</span></button><button type="button" onClick={()=>navigateTo('settings')}>Settings <span>↗</span></button><button type="button" onClick={()=>{setAccountMenuOpen(false);signOut()}}>Sign out <span>↗</span></button></div>}
         </div>
       </header>
       <main className="app-shell workspace-main editorial-main">
         <div className="editorial-context"><button type="button" className="family-switch-link" onClick={()=>setShowTreeChooser(true)}>{familyTree.name}<span aria-hidden="true">⌄</span></button><div className="workspace-save"><span role="status" className={'save-pill save-' + saveState}><i/>{statusText}</span>{saveState==='error'&&<button type="button" className="btn-ghost" onClick={()=>setRetrySave(n=>n+1)}>Retry</button>}</div></div>
-        {activeTab !== 'overview' && <section className={'hero editorial-page-title' + (activeTab === 'tree' ? ' tree-title' : '')}>
+        {activeTab !== 'overview' && <section key={activeTab} className={'hero editorial-page-title' + (activeTab === 'tree' ? ' tree-title' : '')}>
           <div><p className="eyebrow">{activeTab === 'tree' ? '01 / LINEAGE' : 'YOUR FAMILY ARCHIVE'}</p><h1>{pageInfo[0]}</h1><p className="subcopy">{pageInfo[1]}</p></div>
           {(activeTab === 'tree' || activeTab === 'members') && <button className="btn-primary" type="button" onClick={() => setShowAddPersonModal(true)}>+ Add family member</button>}
         </section>}
@@ -2150,7 +2285,7 @@ function App() {
               <p className="eyebrow"><span className="editorial-rule"/> THE LIVING ARCHIVE / 01</p>
               <h1>From our roots,<br/><em>we grow.</em></h1>
               <p>Every name carries a story. Every generation leaves something behind. A home for the history of the {familyTree.surnameRoot || familyTree.name} family.</p>
-              <div className="cover-actions"><button type="button" className="btn-primary" onClick={()=>setActiveTab('tree')}>Explore our family tree <span aria-hidden="true">↗</span></button><button type="button" className="text-link" onClick={()=>setActiveTab('members')}>Meet the family <span aria-hidden="true">→</span></button></div>
+              <div className="cover-actions"><button type="button" className="btn-primary" onClick={()=>navigateTo('tree')}>Explore our family tree <span aria-hidden="true">↗</span></button><button type="button" className="text-link" onClick={()=>navigateTo('members')}>Meet the family <span aria-hidden="true">→</span></button></div>
               <div className="cover-caption">A PRIVATE COLLECTION · {familyTree.name}</div>
             </div>
             <div className="cover-art"><span className="cover-art-index">FIG. 01 / FAMILY LINEAGE</span><HeritageIllustration className="cover-engraving"/><div className="cover-art-footer"><span>THE ART OF BELONGING</span><span>UBANI KA BANI</span></div></div>
@@ -2158,10 +2293,10 @@ function App() {
           <section className="archive-numbers" aria-label="Family statistics">
             {[[dashboardStats.totalPeople,'Recorded people'],[allGenerations.length,'Generations'],[lifeEvents.length,'Family milestones'],[clanNames.length,'Clan records']].map(([number,label])=><div key={label}><strong>{String(number).padStart(2,'0')}</strong><span>{label}</span></div>)}
           </section>
-          <section className="archive-people"><div className="editorial-section-head"><div><p className="eyebrow">THE PEOPLE / 02</p><h2>Faces of our family.</h2></div><button className="text-link" type="button" onClick={()=>setActiveTab('members')}>All family members →</button></div>
-            {people.length ? <div className="portrait-strip">{people.slice(0,5).map(person=>{const photo=photos.find(p=>p.id===person.profilePhotoId&&p.status==='approved');return <button type="button" className="portrait-tile" key={person.id} onClick={()=>{setActiveTab('tree');focusPerson(person.id)}}><div className="portrait-frame">{photo?<img src={photo.sourceUrl} alt=""/>:<span>{initials(person)}</span>}<span className="portrait-arrow" aria-hidden="true">↗</span></div><strong>{fullName(person)}</strong><small>{person.deceased?'In remembrance':'Family member'}</small></button>})}</div> : <div className="archive-empty"><HeritageMark/><div><h3>Begin with a name.</h3><p>Add your first family member and start tracing your roots.</p></div><button type="button" className="btn-primary" onClick={()=>setShowAddPersonModal(true)}>+ Add a person</button></div>}
+          <section className="archive-people"><div className="editorial-section-head"><div><p className="eyebrow">THE PEOPLE / 02</p><h2>Faces of our family.</h2></div><button className="text-link" type="button" onClick={()=>navigateTo('members')}>All family members →</button></div>
+            {people.length ? <div className="portrait-strip">{people.slice(0,5).map(person=>{const photo=photos.find(p=>p.id===person.profilePhotoId&&p.status==='approved');return <button type="button" className="portrait-tile" key={person.id} onClick={()=>navigateTo('tree', person.id)}><div className="portrait-frame">{photo?<img src={photo.sourceUrl} alt=""/>:<span>{initials(person)}</span>}<span className="portrait-arrow" aria-hidden="true">↗</span></div><strong>{fullName(person)}</strong><small>{person.deceased?'In remembrance':'Family member'}</small></button>})}</div> : <div className="archive-empty"><HeritageMark/><div><h3>Begin with a name.</h3><p>Add your first family member and start tracing your roots.</p></div><button type="button" className="btn-primary" onClick={()=>setShowAddPersonModal(true)}>+ Add a person</button></div>}
           </section>
-          <section className="archive-chapters"><div className="editorial-section-head"><div><p className="eyebrow">THE COLLECTION / 03</p><h2>More than a family tree.</h2></div></div><div className="chapter-grid">{[['clan','01','Our heritage','Keep our clan names and origins alive.'],['events','02','Life & memories','Remember the moments that shaped us.'],['invitations','03','Family connections','Manage invitations and linked family records.']].map(([key,index,title,description])=><button type="button" key={key} className="chapter-tile" onClick={()=>setActiveTab(key)}><div className="chapter-index"><span>CHAPTER {index}</span><NavGlyph name={key}/></div><h3>{title}</h3><p>{description}</p><span className="chapter-arrow">Explore chapter ↗</span></button>)}</div></section>
+          <section className="archive-chapters"><div className="editorial-section-head"><div><p className="eyebrow">THE COLLECTION / 03</p><h2>More than a family tree.</h2></div></div><div className="chapter-grid">{[['clan','01','Our heritage','Keep our clan names and origins alive.'],['events','02','Life & memories','Remember the moments that shaped us.'],['invitations','03','Family connections','Manage invitations and linked family records.']].map(([key,index,title,description])=><button type="button" key={key} className="chapter-tile" onClick={()=>navigateTo(key)}><div className="chapter-index"><span>CHAPTER {index}</span><NavGlyph name={key}/></div><h3>{title}</h3><p>{description}</p><span className="chapter-arrow">Explore chapter ↗</span></button>)}</div></section>
           <footer className="archive-footer"><HeritageMark/><span>Preserve what matters. Pass it on.</span><span>Ubani Ka Bani</span></footer>
         </div>}
 
@@ -2170,7 +2305,7 @@ function App() {
           {!directoryPeople.length && <div className="empty-state">No family members match. Add a relative or change your search.</div>}
           <div className="directory-grid">{directoryPeople.map(person => {
             const photo = photos.find(item => item.id === person.profilePhotoId && item.status === 'approved')
-            return <article className="directory-person" key={person.id}><div className="avatar-wrap">{photo ? <img src={photo.sourceUrl} alt=""/> : <span>{initials(person)}</span>}</div><h3>{fullName(person)}</h3><p>{person.deceased ? 'In remembrance' : 'Living'}{person.dateOfBirthYearEstimate ? ' · Born c. ' + person.dateOfBirthYearEstimate : ''}</p><div className="actions"><button type="button" className="btn-ghost" onClick={() => { setActiveTab('tree'); focusPerson(person.id) }}>View in tree</button><button type="button" className="btn-ghost" onClick={() => openEditPersonModal(person)}>Edit profile</button></div></article>
+            return <article className="directory-person" key={person.id}><div className="avatar-wrap">{photo ? <img src={photo.sourceUrl} alt=""/> : <span>{initials(person)}</span>}</div><h3>{fullName(person)}</h3><p>{person.deceased ? 'In remembrance' : 'Living'}{person.dateOfBirthYearEstimate ? ' · Born c. ' + person.dateOfBirthYearEstimate : ''}</p><div className="actions"><button type="button" className="btn-ghost" onClick={() => navigateTo('tree', person.id)}>View in tree</button><button type="button" className="btn-ghost" onClick={() => openEditPersonModal(person)}>Edit profile</button></div></article>
           })}</div>
         </section>}
 
@@ -2290,7 +2425,7 @@ function App() {
             {selectedPerson && (
               <aside className="profile-panel">
                 <div className="profile-title"><p className="eyebrow">MEMBER PROFILE</p><button className="node-icon" type="button" aria-label="Close profile" onClick={()=>setSelectedPersonId('')}>×</button></div>
-                <div className="profile-identity"><div className="avatar-wrap">{photos.find(p => p.id === selectedPerson.profilePhotoId && p.status === 'approved') ? <img src={photos.find(p => p.id === selectedPerson.profilePhotoId && p.status === 'approved').sourceUrl} alt=""/> : <span>{initials(selectedPerson)}</span>}</div><h3>{fullName(selectedPerson)}</h3></div>
+                <div className="profile-identity" key={selectedPerson.id}><div className="avatar-wrap">{photos.find(p => p.id === selectedPerson.profilePhotoId && p.status === 'approved') ? <img src={photos.find(p => p.id === selectedPerson.profilePhotoId && p.status === 'approved').sourceUrl} alt=""/> : <span>{initials(selectedPerson)}</span>}</div><h3>{fullName(selectedPerson)}</h3></div>
                 <div className="profile-primary-actions"><button type="button" className="btn-primary" onClick={()=>openEditPersonModal(selectedPerson)}>Edit profile</button><button type="button" className="btn-ghost" onClick={()=>openQuickAddModal(selectedPerson.id,'child')}>+ Relative</button></div>
                 <p>{selectedPerson.email || 'No email attached'}</p>
                 <p>{selectedPerson.phone || 'No phone attached'}</p>
