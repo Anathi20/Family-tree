@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
+import { buildGenerations, groupGenerationPeople, validateRelationshipChanges, possibleDuplicates } from './treeEngine.js'
 import { emptyTreeData, migrateAccountData, withActiveTree } from './treeData.js'
 import { login as apiLogin, register as apiRegister, getUserData as apiGetUserData, saveUserData as apiSaveUserData, logout as apiLogout, setAuthToken as apiSetAuthToken, clearAuthToken as apiClearAuthToken } from './api.js'
 
@@ -179,366 +180,6 @@ function isChildOfSpousePair(personId, relationships) {
   return false
 }
 
-function buildGenerations(people, relationships, collapsedMap) {
-  const knownIds = new Set(people.map((person) => person.id))
-  const parentRelationships = relationships.filter((relationship) => relationship.type === 'parent' && knownIds.has(relationship.parentId) && knownIds.has(relationship.childId))
-  const spouseRelationships = relationships.filter((relationship) => relationship.type === 'spouse')
-  const allPersonIds = people.map((person) => person.id)
-
-  if (allPersonIds.length === 0) return []
-
-  // Union-Find for spouse components so spouses always share the same generation variable.
-  const parent = new Map(allPersonIds.map((idValue) => [idValue, idValue]))
-
-  function find(idValue) {
-    const currentParent = parent.get(idValue)
-    if (currentParent !== idValue) {
-      const root = find(currentParent)
-      parent.set(idValue, root)
-      return root
-    }
-    return idValue
-  }
-
-  function union(a, b) {
-    const rootA = find(a)
-    const rootB = find(b)
-    if (rootA !== rootB) {
-      parent.set(rootB, rootA)
-    }
-  }
-
-  spouseRelationships.forEach((relationship) => {
-    if (parent.has(relationship.personAId) && parent.has(relationship.personBId)) union(relationship.personAId, relationship.personBId)
-  })
-
-  const membersByRoot = new Map()
-  allPersonIds.forEach((idValue) => {
-    const root = find(idValue)
-    if (!membersByRoot.has(root)) membersByRoot.set(root, [])
-    membersByRoot.get(root).push(idValue)
-  })
-
-  const generationByRoot = new Map(Array.from(membersByRoot.keys()).map((root) => [root, 1]))
-  const hasRecordedParentById = new Map(allPersonIds.map((personId) => [personId, false]))
-  parentRelationships.forEach((relationship) => {
-    hasRecordedParentById.set(relationship.childId, true)
-  })
-
-  let changed = true
-  let passes = 0
-  // Bound relaxation so contradictory imported relationships cannot freeze the UI.
-  while (changed && passes < Math.max(1, allPersonIds.length + 1)) {
-    passes += 1
-    changed = false
-
-    // Parent-first normalization (constrained): lift only root-like parent components so untouched branches stay fixed.
-    parentRelationships.forEach((relationship) => {
-      const parentRoot = find(relationship.parentId)
-      const childRoot = find(relationship.childId)
-      if (parentRoot === childRoot) return
-
-      const parentComponentMembers = membersByRoot.get(parentRoot) || [relationship.parentId]
-      const isRootLikeComponent = parentComponentMembers.every((memberId) => !hasRecordedParentById.get(memberId))
-      if (!isRootLikeComponent) return
-
-      const parentGeneration = generationByRoot.get(parentRoot) ?? 1
-      const childGeneration = generationByRoot.get(childRoot) ?? 1
-      const targetParentGeneration = Math.max(1, childGeneration - 1)
-
-      if (parentGeneration > targetParentGeneration) {
-        generationByRoot.set(parentRoot, targetParentGeneration)
-        changed = true
-      }
-    })
-
-    // Parent->child constraints at component level.
-    parentRelationships.forEach((relationship) => {
-      const parentRoot = find(relationship.parentId)
-      const childRoot = find(relationship.childId)
-      if (parentRoot === childRoot) return
-
-      const parentGeneration = generationByRoot.get(parentRoot) ?? 1
-      const childGeneration = generationByRoot.get(childRoot) ?? 1
-      const targetChildGeneration = parentGeneration + 1
-
-      if (childGeneration < targetChildGeneration) {
-        generationByRoot.set(childRoot, targetChildGeneration)
-        changed = true
-      }
-    })
-
-    // Sibling normalization: children of the same parent sit on one row.
-    const childrenByParent = new Map()
-    parentRelationships.forEach((relationship) => {
-      if (!childrenByParent.has(relationship.parentId)) childrenByParent.set(relationship.parentId, [])
-      childrenByParent.get(relationship.parentId).push(relationship.childId)
-    })
-
-    childrenByParent.forEach((childIds, parentId) => {
-      if (childIds.length < 2) return
-      const parentRoot = find(parentId)
-      const parentGeneration = generationByRoot.get(parentRoot) ?? 1
-
-      const targetSiblingGeneration = Math.max(
-        parentGeneration + 1,
-        ...childIds.map((childId) => generationByRoot.get(find(childId)) ?? parentGeneration + 1),
-      )
-
-      childIds.forEach((childId) => {
-        const childRoot = find(childId)
-        const currentGeneration = generationByRoot.get(childRoot) ?? 1
-        if (currentGeneration < targetSiblingGeneration) {
-          generationByRoot.set(childRoot, targetSiblingGeneration)
-          changed = true
-        }
-      })
-    })
-
-    // Strict sibling normalization: children with the exact same two parents must share one row.
-    const parentIdsByChild = new Map()
-    parentRelationships.forEach((relationship) => {
-      if (!parentIdsByChild.has(relationship.childId)) parentIdsByChild.set(relationship.childId, new Set())
-      parentIdsByChild.get(relationship.childId).add(relationship.parentId)
-    })
-
-    const childrenByTwoParentKey = new Map()
-    parentIdsByChild.forEach((parentIdsSet, childId) => {
-      const parentIds = [...parentIdsSet].sort()
-      if (parentIds.length !== 2) return
-      const key = `${parentIds[0]}|${parentIds[1]}`
-      if (!childrenByTwoParentKey.has(key)) {
-        childrenByTwoParentKey.set(key, { parentIds, childIds: [] })
-      }
-      childrenByTwoParentKey.get(key).childIds.push(childId)
-    })
-
-    childrenByTwoParentKey.forEach(({ parentIds, childIds }) => {
-      if (childIds.length < 2) return
-
-      const maxParentGeneration = Math.max(
-        generationByRoot.get(find(parentIds[0])) ?? 1,
-        generationByRoot.get(find(parentIds[1])) ?? 1,
-      )
-
-      const targetSiblingGeneration = Math.max(
-        maxParentGeneration + 1,
-        ...childIds.map((childId) => generationByRoot.get(find(childId)) ?? maxParentGeneration + 1),
-      )
-
-      childIds.forEach((childId) => {
-        const childRoot = find(childId)
-        const currentGeneration = generationByRoot.get(childRoot) ?? 1
-        if (currentGeneration < targetSiblingGeneration) {
-          generationByRoot.set(childRoot, targetSiblingGeneration)
-          changed = true
-        }
-      })
-    })
-  }
-
-  const generationById = new Map()
-  allPersonIds.forEach((idValue) => {
-    generationById.set(idValue, generationByRoot.get(find(idValue)) ?? 1)
-  })
-
-  const generationMap = new Map()
-  const peopleById = new Map(people.map((person) => [person.id, person]))
-  const peopleOrderIndex = new Map(people.map((person, index) => [person.id, index]))
-
-  function birthOrderValue(personId) {
-    const person = peopleById.get(personId)
-    if (!person) return Number.POSITIVE_INFINITY
-
-    if (person.dateOfBirth) {
-      const date = new Date(person.dateOfBirth)
-      if (!Number.isNaN(date.getTime())) return date.getTime()
-    }
-
-    if (person.dateOfBirthYearEstimate) {
-      const year = Number(person.dateOfBirthYearEstimate)
-      if (!Number.isNaN(year)) return new Date(year, 0, 1).getTime()
-    }
-
-    return Number.POSITIVE_INFINITY
-  }
-
-  allPersonIds.forEach((personId) => {
-    const generation = generationById.get(personId) ?? 1
-    if (!generationMap.has(generation)) {
-      generationMap.set(generation, [])
-    }
-    generationMap.get(generation).push(personId)
-  })
-
-  const generationEntries = Array.from(generationMap.entries()).sort((a, b) => a[0] - b[0])
-  const orderedGenerationIds = new Map()
-
-  generationEntries.forEach(([generation, peopleIds], index) => {
-    if (index === 0) {
-      orderedGenerationIds.set(generation, [...peopleIds])
-      return
-    }
-
-    const previousGeneration = generationEntries[index - 1][0]
-    const previousIds = orderedGenerationIds.get(previousGeneration) || []
-    const previousIndex = new Map(previousIds.map((idValue, position) => [idValue, position]))
-    const allPreviousIds = generationEntries
-      .slice(0, index)
-      .flatMap(([gen]) => orderedGenerationIds.get(gen) || [])
-    const allPreviousIndex = new Map(allPreviousIds.map((idValue, position) => [idValue, position]))
-
-    const parentIdsByChild = new Map()
-    peopleIds.forEach((personId) => {
-      const parentIds = parentRelationships
-        .filter((relationship) => relationship.childId === personId)
-        .map((relationship) => relationship.parentId)
-      parentIdsByChild.set(personId, parentIds)
-    })
-
-    const sorted = [...peopleIds].sort((personA, personB) => {
-      const parentIdsA = parentIdsByChild.get(personA) || []
-      const parentIdsB = parentIdsByChild.get(personB) || []
-      const parentsA = parentIdsA
-        .filter((parentId) => previousIndex.has(parentId))
-        .map((parentId) => previousIndex.get(parentId))
-      const parentsB = parentIdsB
-        .filter((parentId) => previousIndex.has(parentId))
-        .map((parentId) => previousIndex.get(parentId))
-
-      const fallbackParentsA =
-        parentsA.length > 0
-          ? parentsA
-          : parentIdsA.filter((parentId) => allPreviousIndex.has(parentId)).map((parentId) => allPreviousIndex.get(parentId))
-      const fallbackParentsB =
-        parentsB.length > 0
-          ? parentsB
-          : parentIdsB.filter((parentId) => allPreviousIndex.has(parentId)).map((parentId) => allPreviousIndex.get(parentId))
-
-      const anchorA =
-        fallbackParentsA.length > 0
-          ? fallbackParentsA.reduce((sum, value) => sum + value, 0) / fallbackParentsA.length
-          : Number.MAX_SAFE_INTEGER
-      const anchorB =
-        fallbackParentsB.length > 0
-          ? fallbackParentsB.reduce((sum, value) => sum + value, 0) / fallbackParentsB.length
-          : Number.MAX_SAFE_INTEGER
-
-      const familyKeyA = [...parentIdsA].sort().join('|')
-      const familyKeyB = [...parentIdsB].sort().join('|')
-
-      if (anchorA !== anchorB) return anchorA - anchorB
-      if (familyKeyA !== familyKeyB) return familyKeyA.localeCompare(familyKeyB)
-
-      const orderA = peopleOrderIndex.get(personA) ?? Number.MAX_SAFE_INTEGER
-      const orderB = peopleOrderIndex.get(personB) ?? Number.MAX_SAFE_INTEGER
-      if (orderA !== orderB) return orderA - orderB
-
-      const birthA = birthOrderValue(personA)
-      const birthB = birthOrderValue(personB)
-      if (birthA !== birthB) return birthA - birthB
-
-      return personA.localeCompare(personB)
-    })
-
-    const spouseByPerson = new Map()
-    spouseRelationships.forEach((relationship) => {
-      if (!spouseByPerson.has(relationship.personAId)) spouseByPerson.set(relationship.personAId, [])
-      if (!spouseByPerson.has(relationship.personBId)) spouseByPerson.set(relationship.personBId, [])
-      spouseByPerson.get(relationship.personAId).push(relationship.personBId)
-      spouseByPerson.get(relationship.personBId).push(relationship.personAId)
-    })
-
-    const sortedSet = new Set(sorted)
-    const familyKeyByPerson = new Map(
-      sorted.map((personId) => [personId, [...(parentIdsByChild.get(personId) || [])].sort().join('|')]),
-    )
-    const membersByFamilyKey = new Map()
-    sorted.forEach((personId) => {
-      const familyKey = familyKeyByPerson.get(personId) || ''
-      if (!membersByFamilyKey.has(familyKey)) membersByFamilyKey.set(familyKey, [])
-      membersByFamilyKey.get(familyKey).push(personId)
-    })
-
-    const oriented = [...sorted]
-    membersByFamilyKey.forEach((members, familyKey) => {
-      if (!familyKey || members.length < 2) return
-
-      const pivot = members.find((memberId) => {
-        const spouseIds = spouseByPerson.get(memberId) || []
-        return spouseIds.some((spouseId) => sortedSet.has(spouseId) && !members.includes(spouseId))
-      })
-      if (!pivot) return
-
-      const spouseIds = (spouseByPerson.get(pivot) || []).filter(
-        (spouseId) => sortedSet.has(spouseId) && !members.includes(spouseId),
-      )
-      if (spouseIds.length === 0) return
-
-      const spouseId = spouseIds[0]
-      const pivotIndex = oriented.indexOf(pivot)
-      const spouseIndex = oriented.indexOf(spouseId)
-      if (pivotIndex === -1 || spouseIndex === -1) return
-
-      const reorderedMembers =
-        pivotIndex < spouseIndex
-          ? [...members.filter((memberId) => memberId !== pivot), pivot]
-          : [pivot, ...members.filter((memberId) => memberId !== pivot)]
-
-      const memberIndices = []
-      oriented.forEach((memberId, memberIndex) => {
-        if ((familyKeyByPerson.get(memberId) || '') === familyKey) {
-          memberIndices.push(memberIndex)
-        }
-      })
-
-      memberIndices.forEach((memberIndex, position) => {
-        oriented[memberIndex] = reorderedMembers[position]
-      })
-    })
-
-    orderedGenerationIds.set(generation, oriented)
-  })
-
-  return generationEntries.map(([generation]) => ({
-    generation,
-    peopleIds: orderedGenerationIds.get(generation) || [],
-  }))
-}
-
-function groupGenerationPeople(peopleIds, relationships) {
-  const spouseRelationships = relationships.filter((relationship) => relationship.type === 'spouse')
-  const spouseByPerson = new Map()
-
-  spouseRelationships.forEach((relationship) => {
-    if (!spouseByPerson.has(relationship.personAId)) spouseByPerson.set(relationship.personAId, [])
-    if (!spouseByPerson.has(relationship.personBId)) spouseByPerson.set(relationship.personBId, [])
-    spouseByPerson.get(relationship.personAId).push(relationship.personBId)
-    spouseByPerson.get(relationship.personBId).push(relationship.personAId)
-  })
-
-  const inLevel = new Set(peopleIds)
-  const consumed = new Set()
-  const grouped = []
-
-  peopleIds.forEach((personId) => {
-    if (consumed.has(personId)) return
-    const spouseInSameLevel = (spouseByPerson.get(personId) || []).find((spouseId) => inLevel.has(spouseId) && !consumed.has(spouseId))
-
-    if (spouseInSameLevel) {
-      grouped.push([personId, spouseInSameLevel])
-      consumed.add(personId)
-      consumed.add(spouseInSameLevel)
-      return
-    }
-
-    grouped.push([personId])
-    consumed.add(personId)
-  })
-
-  return grouped
-}
-
 function getRelatedPersonIds(personId, relationships) {
   const relatedIds = new Set()
   relationships.forEach((relationship) => {
@@ -606,6 +247,11 @@ function App() {
   const [showQuickAddModal, setShowQuickAddModal] = useState(false)
   const [deleteCandidateId, setDeleteCandidateId] = useState('')
   const treeCanvasRef = useRef(null)
+  const treeScrollRef = useRef(null)
+  const panRef = useRef(null)
+  const [isPanning, setIsPanning] = useState(false)
+  const [focusRequest, setFocusRequest] = useState(null)
+  const [relationForm, setRelationForm] = useState({ otherId: '', kind: 'parent', mode: 'biological' })
   const [connectorLines, setConnectorLines] = useState([])
   const [connectorSize, setConnectorSize] = useState({ width: 0, height: 0 })
 
@@ -779,6 +425,8 @@ function App() {
     setCollapsed({})
     setSearch('')
     setTreeZoom(1)
+    setFocusRequest(null)
+    setRelationForm({ otherId: '', kind: 'parent', mode: 'biological' })
     setActiveTab('tree')
     setShowAddPersonModal(false)
     setShowQuickAddModal(false)
@@ -942,7 +590,8 @@ function App() {
     })
   }, [search, people, clanNames])
 
-  const visibleSet = useMemo(() => new Set(filteredPeople.map((p) => p.id)), [filteredPeople])
+  const searchMatches = useMemo(() => new Set(search.trim() ? filteredPeople.map(p => p.id) : []), [search, filteredPeople])
+  const searchActive = Boolean(search.trim())
 
   const lineageLevels = useMemo(
     () => {
@@ -969,19 +618,17 @@ function App() {
         })
       }
 
-      return buildGenerations(people, relationships, collapsed)
+      return buildGenerations(people, relationships)
         .map((level) => ({
           ...level,
           peopleIds: level.peopleIds.filter(
             (idValue) =>
-              visibleSet.has(idValue) &&
-              !hiddenCards[idValue] &&
-              !collapsedDescendants.has(idValue),
+              !hiddenCards[idValue] && !collapsedDescendants.has(idValue),
           ),
         }))
         .filter((level) => level.peopleIds.length > 0)
     },
-    [people, relationships, collapsed, visibleSet, hiddenCards],
+    [people, relationships, collapsed, hiddenCards],
   )
 
   const selectedPerson = peopleById[selectedPersonId]
@@ -1345,7 +992,7 @@ function App() {
       resizeObserver?.disconnect()
       window.removeEventListener('resize', scheduleConnectorUpdate)
     }
-  }, [lineageLevels, relationships, treeZoom])
+  }, [lineageLevels, relationships, treeZoom, activeTab, showTreeChooser, selectedPersonId])
 
   function logAction(action, details) {
     setAuditLog((current) => [
@@ -1363,6 +1010,7 @@ function App() {
 
   function selectPerson(personId) {
     setSelectedPersonId(personId)
+    setRelationForm({ otherId: '', kind: 'parent', mode: 'biological' })
     const relatedIds = getRelatedPersonIds(personId, relationships)
     setHiddenCards((current) => {
       const next = { ...current }
@@ -1375,6 +1023,87 @@ function App() {
       })
       return changed ? next : current
     })
+  }
+
+  function focusPerson(personId) {
+    if (!peopleById[personId]) return
+    setHiddenCards(current => ({ ...current, [personId]: false }))
+    setCollapsed({})
+    selectPerson(personId)
+    setFocusRequest({ personId })
+  }
+
+  useEffect(() => {
+    if (!focusRequest) return
+    const frame = requestAnimationFrame(() => {
+      const node = Array.from(treeCanvasRef.current?.querySelectorAll('[data-person-id]') || []).find(el => el.dataset.personId === focusRequest.personId)
+      const viewport = treeScrollRef.current
+      if (!node || !viewport) return
+      const n = node.getBoundingClientRect(), v = viewport.getBoundingClientRect()
+      viewport.scrollTo({ left: viewport.scrollLeft + n.left - v.left - (v.width - n.width) / 2, top: viewport.scrollTop + n.top - v.top - (v.height - n.height) / 2, behavior: 'smooth' })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [focusRequest])
+
+  function adjustZoom(value) {
+    setTreeZoom(Math.max(0.25, Math.min(2, Math.round(value * 100) / 100)))
+  }
+
+  function fitTree() {
+    const viewport = treeScrollRef.current, canvas = treeCanvasRef.current
+    if (!viewport || !canvas) return
+    adjustZoom(Math.min((viewport.clientWidth - 24) / Math.max(canvas.offsetWidth, 1), (viewport.clientHeight - 24) / Math.max(canvas.offsetHeight, 1), 1))
+    viewport.scrollTo({ left: 0, top: 0 })
+  }
+
+  function beginPan(event) {
+    if (event.pointerType !== 'mouse' || event.button !== 0 || event.target.closest('[data-person-id], button, input, select, a')) return
+    const el = event.currentTarget
+    panRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, left: el.scrollLeft, top: el.scrollTop }
+    el.setPointerCapture(event.pointerId)
+    setIsPanning(true)
+  }
+
+  function movePan(event) {
+    const p = panRef.current
+    if (!p || p.id !== event.pointerId) return
+    event.currentTarget.scrollLeft = p.left - (event.clientX - p.x)
+    event.currentTarget.scrollTop = p.top - (event.clientY - p.y)
+  }
+
+  function endPan() {
+    panRef.current = null
+    setIsPanning(false)
+  }
+
+  function addExistingRelationship(event) {
+    event.preventDefault()
+    if (!selectedPersonId || !relationForm.otherId) return
+    const r = relationForm.kind === 'spouse'
+      ? { id: id('rel-spouse'), type: 'spouse', personAId: selectedPersonId, personBId: relationForm.otherId, mode: relationForm.mode }
+      : { id: id('rel-parent'), type: 'parent', parentId: relationForm.kind === 'parent' ? relationForm.otherId : selectedPersonId, childId: relationForm.kind === 'parent' ? selectedPersonId : relationForm.otherId, mode: relationForm.mode }
+    const error = validateRelationshipChanges(people, relationships, [r])
+    if (error) { setFeedback(error); return }
+    captureSnapshot()
+    setRelationships(current => [...current, r])
+    logAction('relationship_added', r.id)
+    setRelationForm({ otherId: '', kind: 'parent', mode: 'biological' })
+    setFeedback('Relationship added.')
+  }
+
+  function removeRelationship(relationshipId) {
+    if (!window.confirm('Remove this connection? Both family members will remain in the tree.')) return
+    captureSnapshot()
+    setRelationships(current => current.filter(r => r.id !== relationshipId))
+    logAction('relationship_removed', relationshipId)
+    setFeedback('Relationship removed.')
+  }
+
+  function updateRelationshipMode(relationshipId, mode) {
+    captureSnapshot()
+    setRelationships(current => current.map(r => r.id === relationshipId ? { ...r, mode } : r))
+    logAction('relationship_updated', relationshipId)
+    setFeedback('Relationship updated.')
   }
 
   function hideCard(personId) {
@@ -1432,8 +1161,7 @@ function App() {
   }
 
   function revealPerson(personId) {
-    setHiddenCards((current) => ({ ...current, [personId]: false }))
-    selectPerson(personId)
+    focusPerson(personId)
   }
 
   function showAllHiddenCards() {
@@ -1645,6 +1373,7 @@ function App() {
       }
     }
 
+    if (!approveNewPerson(newPerson, relationshipsToAdd)) return
     applyAction({
       type: 'new_person',
       title: `Quick add: ${fullName(newPerson)}`,
@@ -1654,6 +1383,17 @@ function App() {
 
     setFeedback(`Added ${fullName(newPerson)} as ${quickAddForm.relationType} of ${fullName(peopleById[quickAddForm.targetPersonId])}.`)
     setShowQuickAddModal(false)
+  }
+
+  function approveNewPerson(person, additions) {
+    const error = validateRelationshipChanges([...people, person], relationships, additions)
+    if (error) { setFeedback(error); return false }
+    const matches = possibleDuplicates(person, people)
+    if (matches.length && !window.confirm('Possible duplicate: ' + matches.map(fullName).join(', ') + '. Add this person anyway?')) {
+      setFeedback('Person not added. Review the existing member first.')
+      return false
+    }
+    return true
   }
 
   function applyAction(item) {
@@ -1808,6 +1548,7 @@ function App() {
       })
     }
 
+    if (!approveNewPerson(newPerson, relationshipsToAdd)) return
     applyAction({
       type: 'new_person',
       title: `New person: ${fullName(newPerson)}`,
@@ -1900,8 +1641,6 @@ function App() {
       return
     }
 
-    captureSnapshot()
-
     const relationship = {
       id: id('rel-spouse'),
       type: 'spouse',
@@ -1910,6 +1649,9 @@ function App() {
       mode: partnerForm.relationshipMode,
     }
 
+    const error = validateRelationshipChanges(people, relationships, [relationship])
+    if (error) { setFeedback(error); return }
+    captureSnapshot()
     setRelationships((current) => [...current, relationship])
     logAction(
       'partner_connected',
@@ -2409,15 +2151,20 @@ function App() {
                 Zoom
                 <input
                   type="range"
-                  min="0.7"
-                  max="1.5"
-                  step="0.1"
+                  min="0.25"
+                  max="2"
+                  step="0.05"
                   value={treeZoom}
-                  onChange={(event) => setTreeZoom(Number(event.target.value))}
+                  onChange={(event) => adjustZoom(Number(event.target.value))}
                 />
               </label>
 
               <div className="toolbar-actions">
+                <button type="button" className="btn-ghost" aria-label="Zoom out" onClick={() => adjustZoom(treeZoom - 0.1)}>−</button>
+                <span className="zoom-value">{Math.round(treeZoom * 100)}%</span>
+                <button type="button" className="btn-ghost" aria-label="Zoom in" onClick={() => adjustZoom(treeZoom + 0.1)}>+</button>
+                <button type="button" className="btn-ghost" onClick={fitTree}>Fit tree</button>
+                <button type="button" className="btn-ghost" onClick={() => adjustZoom(1)}>Reset zoom</button>
                 <button type="button" className="btn-primary" onClick={() => setShowAddPersonModal(true)}>
                   Add New Person
                 </button>
@@ -2433,9 +2180,15 @@ function App() {
             </div>
           </div>
 
-          <div className="tree-and-profile">
-            <div className="tree-scroll" aria-label="Tree panning area">
-              <div className="tree-canvas" style={{ transform: `scale(${treeZoom})` }} ref={treeCanvasRef}>
+          {searchActive && <div className="tree-search-results" aria-live="polite">
+            <span>{filteredPeople.length} matching {filteredPeople.length === 1 ? 'person' : 'people'}</span>
+            {filteredPeople.slice(0, 30).map(person => <button key={person.id} type="button" className="btn-ghost" onClick={() => focusPerson(person.id)}>{fullName(person)}</button>)}
+            {filteredPeople.length > 30 && <span>Refine your search to see more.</span>}
+            <button type="button" className="btn-ghost" onClick={() => setSearch('')}>Clear</button>
+          </div>}
+          <div className={'tree-and-profile' + (!selectedPerson ? ' no-profile' : '')}>
+            <div ref={treeScrollRef} className={'tree-scroll' + (isPanning ? ' is-panning' : '')} aria-label="Tree panning area" tabIndex={0} onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
+              <div className="tree-canvas" style={{ zoom: treeZoom }} ref={treeCanvasRef}>
                 <svg
                   className="connector-layer"
                   width={connectorSize.width}
@@ -2453,7 +2206,7 @@ function App() {
                   ))}
                 </svg>
                 {lineageLevels.length === 0 ? (
-                  <div className="empty-state">No tree nodes match your search.</div>
+                  <div className="empty-state">No visible family members. Add a person or reveal hidden branches.</div>
                 ) : (
                   lineageLevels.map((level, levelIndex) => (
                     <div key={`generation-${level.generation || levelIndex + 1}`}>
@@ -2485,7 +2238,7 @@ function App() {
                                 return (
                                   <article
                                     key={person.id}
-                                    className={isCenter ? 'person-node is-center' : 'person-node'}
+                                    className={['person-node', isCenter ? 'is-center' : '', searchMatches.has(person.id) ? 'is-search-match' : ''].filter(Boolean).join(' ')}
                                     data-person-id={person.id}
                                     onClick={() => selectPerson(person.id)}
                                     role="button"
@@ -2589,6 +2342,39 @@ function App() {
                     </button>
                   ))}
                 </div>
+                <details className="relationship-editor">
+                  <summary>Manage relationships</summary>
+                  {relationships.filter(r => r.type === 'parent' ? r.parentId === selectedPersonId || r.childId === selectedPersonId : r.type === 'spouse' && (r.personAId === selectedPersonId || r.personBId === selectedPersonId)).map(r => {
+                    const otherId = r.type === 'parent' ? (r.parentId === selectedPersonId ? r.childId : r.parentId) : (r.personAId === selectedPersonId ? r.personBId : r.personAId)
+                    const label = r.type === 'spouse' ? 'Partner' : r.parentId === selectedPersonId ? 'Child' : 'Parent'
+                    return <div className="relationship-row" key={r.id}>
+                      <strong>{label}: {peopleById[otherId] ? fullName(peopleById[otherId]) : 'Missing person'}</strong>
+                      <select aria-label={label + ' relationship type'} value={r.mode || (r.type === 'parent' ? 'biological' : 'partner')} onChange={event => updateRelationshipMode(r.id, event.target.value)}>
+                        {(r.type === 'parent' ? ['biological', 'adoptive', 'step'] : ['married', 'partner', 'divorced', 'separated', 'widowed']).map(mode => <option key={mode} value={mode}>{mode}</option>)}
+                      </select>
+                      <button type="button" className="btn-ghost" onClick={() => removeRelationship(r.id)}>Remove connection</button>
+                    </div>
+                  })}
+                  <form className="stack" onSubmit={addExistingRelationship}>
+                    <label>Connect existing person
+                      <select required value={relationForm.otherId} onChange={e => setRelationForm(current => ({ ...current, otherId: e.target.value }))}>
+                        <option value="">Choose person</option>
+                        {people.filter(p => p.id !== selectedPersonId).map(p => <option key={p.id} value={p.id}>{fullName(p)}</option>)}
+                      </select>
+                    </label>
+                    <label>Relationship to selected person
+                      <select value={relationForm.kind} onChange={e => setRelationForm(current => ({ ...current, kind: e.target.value, mode: e.target.value === 'spouse' ? 'partner' : 'biological' }))}>
+                        <option value="parent">Parent</option><option value="child">Child</option><option value="spouse">Partner</option>
+                      </select>
+                    </label>
+                    <label>Type
+                      <select value={relationForm.mode} onChange={e => setRelationForm(current => ({ ...current, mode: e.target.value }))}>
+                        {(relationForm.kind === 'spouse' ? ['partner','married','divorced','separated','widowed'] : ['biological','adoptive','step']).map(mode => <option key={mode} value={mode}>{mode}</option>)}
+                      </select>
+                    </label>
+                    <button className="btn-primary" type="submit">Add connection</button>
+                  </form>
+                </details>
                 <p>{selectedPerson.notes || 'No profile notes yet.'}</p>
               </aside>
             )}
