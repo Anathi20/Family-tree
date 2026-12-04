@@ -243,6 +243,27 @@ function NavGlyph({ name }) {
   return <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name] || paths.overview}/></svg>
 }
 
+// Keep an exiting dialog visible briefly, but never interactive. Retained
+// content is discarded on unmount (including tree/account switches).
+function MotionPresence({ children }) {
+  const [retained, setRetained] = useState(children || null)
+  useLayoutEffect(() => {
+    if (children) {
+      setRetained(children)
+      return
+    }
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setRetained(null)
+      return
+    }
+    const timer = window.setTimeout(() => setRetained(null), 170)
+    return () => window.clearTimeout(timer)
+  }, [children])
+  if (!children && !retained) return null
+  const exiting = !children
+  return <div className={'motion-presence' + (exiting ? ' is-exiting' : '')} inert={exiting} aria-hidden={exiting || undefined}>{children || retained}</div>
+}
+
 function App() {
   const initialAppState = loadInitialAppState()
   const [currentUser, setCurrentUser] = useState(null)
@@ -566,6 +587,8 @@ function App() {
       setFeedback('Could not revoke your session on the server. Check your connection and retry logout.')
       return
     }
+    navigationSequenceRef.current += 1
+    navigationTransitionRef.current?.skipTransition()
     setCurrentUser(null)
     setShowTreeChooser(false)
     treeDataRef.current = {}
@@ -1152,10 +1175,11 @@ function App() {
     const previousFocus = document.activeElement
     const previousOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
-    const dialog = () => Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"]')).at(-1)
+    const dialog = () => Array.from(document.querySelectorAll('[role="dialog"][aria-modal="true"]')).filter(el => !el.closest('[inert]')).at(-1)
     const frame = requestAnimationFrame(() => {
       const el = dialog()
-      el?.querySelector('input:not([type="hidden"]), select, textarea, button')?.focus({ preventScroll: true })
+      const target = el?.querySelector('input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled])') || el?.querySelector('button:not([disabled])')
+      target?.focus({ preventScroll: true })
     })
     function handleKeys(event) {
       if (event.key === 'Escape') {
@@ -2259,7 +2283,7 @@ function App() {
   const statusText = ({ saved: 'All changes saved', saving: 'Saving…', error: 'Unsaved changes', conflict: 'Save conflict — preserve edits before reload' })[saveState]
 
   return (
-    <div className={'workspace-shell editorial-shell page-' + activeTab}>
+    <div className={'workspace-shell editorial-shell page-' + activeTab + (typeof document.startViewTransition === 'function' ? ' native-transitions' : '')}>
       <header className="editorial-header">
         <button className="editorial-wordmark" type="button" onClick={() => navigateTo('overview')} aria-label="Ubani Ka Bani home"><HeritageMark/><span>Ubani Ka Bani<small>THE FAMILY ARCHIVE</small></span></button>
         <nav className="editorial-nav" aria-label="Main sections">
@@ -2267,7 +2291,7 @@ function App() {
         </nav>
         <div className="editorial-account" ref={accountMenuRef}>
           <button className="account-menu-trigger" type="button" aria-expanded={accountMenuOpen} aria-controls="family-account-menu" onClick={()=>setAccountMenuOpen(v=>!v)}><span className="account-avatar">{(currentUser?.fullName || 'U').split(/\s+/).slice(0,2).map(word=>word[0]).join('')}</span><span className="account-menu-name">{currentUser?.fullName || activeUser.fullName}</span><span aria-hidden="true">⌄</span></button>
-          {accountMenuOpen && <div className="editorial-account-menu" id="family-account-menu"><span className="eyebrow">CURRENT FAMILY</span><strong>{familyTree.name}</strong><button type="button" onClick={()=>{setAccountMenuOpen(false);setShowTreeChooser(true)}}>Switch family tree <span>↗</span></button><button type="button" onClick={()=>navigateTo('invitations')}>Family access <span>↗</span></button><button type="button" onClick={()=>navigateTo('settings')}>Settings <span>↗</span></button><button type="button" onClick={()=>{setAccountMenuOpen(false);signOut()}}>Sign out <span>↗</span></button></div>}
+          <div className={'editorial-account-menu' + (accountMenuOpen ? ' is-open' : '')} id="family-account-menu" inert={!accountMenuOpen} aria-hidden={!accountMenuOpen}><span className="eyebrow">CURRENT FAMILY</span><strong>{familyTree.name}</strong><button type="button" onClick={()=>{setAccountMenuOpen(false);setShowTreeChooser(true)}}>Switch family tree <span>↗</span></button><button type="button" onClick={()=>navigateTo('invitations')}>Family access <span>↗</span></button><button type="button" onClick={()=>navigateTo('settings')}>Settings <span>↗</span></button><button type="button" onClick={()=>{setAccountMenuOpen(false);signOut()}}>Sign out <span>↗</span></button></div>
         </div>
       </header>
       <main className="app-shell workspace-main editorial-main">
@@ -2502,6 +2526,7 @@ function App() {
         </section>
       )}
 
+      <MotionPresence>
       {showAddPersonModal && (
         <div className="modal-backdrop" onClick={() => setShowAddPersonModal(false)} role="presentation">
           <div className="modal-card" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
@@ -2710,7 +2735,9 @@ function App() {
           </div>
         </div>
       )}
+      </MotionPresence>
 
+      <MotionPresence>
       {showQuickAddModal && (
         <div className="modal-backdrop" onClick={() => setShowQuickAddModal(false)} role="presentation">
           <div className="modal-card" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
@@ -3095,7 +3122,9 @@ function App() {
           </div>
         </div>
       )}
+      </MotionPresence>
 
+      <MotionPresence>
       {showEditPersonModal && editPersonForm && (
         <div
           className="modal-backdrop"
@@ -3238,7 +3267,9 @@ function App() {
           </div>
         </div>
       )}
+      </MotionPresence>
 
+      <MotionPresence>
       {deleteCandidate && (
         <div className="modal-backdrop" onClick={() => setDeleteCandidateId('')} role="presentation">
           <div className="modal-card confirm-modal" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
@@ -3260,7 +3291,9 @@ function App() {
           </div>
         </div>
       )}
+      </MotionPresence>
 
+      <MotionPresence>
       {showPartnerModal && (
         <div className="modal-backdrop" onClick={() => setShowPartnerModal(false)} role="presentation">
           <div className="modal-card" onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true">
@@ -3318,6 +3351,7 @@ function App() {
           </div>
         </div>
       )}
+      </MotionPresence>
 
       {activeTab === 'events' && (
         <section className="panel split">
