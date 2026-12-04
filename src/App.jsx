@@ -2096,79 +2096,50 @@ function App() {
               <div className="auth-art-footer"><span>EST. FOR GENERATIONS</span><span>01 — THE FAMILY ARCHIVE</span></div>
             </aside>
             <div className="auth-panel">
-              <div className="auth-panel-kicker"><HeritageMark/> Your family, your legacy.</div>
-              <div className="auth-head">
-                <div>
-                  <p className="eyebrow">{authMode === 'login' ? 'Sign in' : 'Register'}</p>
-                  <h2 key={authMode}>{authMode === 'login' ? 'Welcome back.' : 'Begin your archive.'}</h2>
-                  <p className="auth-note">
-                    {authMode === 'login'
-                      ? 'Enter your account details to continue managing your tree.'
-                      : 'Create a secure account to save your family tree data.'}
-                  </p>
+              <div className="auth-panel-inner">
+                <div className="auth-panel-kicker"><HeritageMark/> Your family, your legacy.</div>
+                <div className="auth-head">
+                  <div className="auth-copy-stack">
+                    <div className={'auth-copy' + (authMode === 'login' ? ' is-visible' : '')} aria-hidden={authMode !== 'login'}>
+                      <p className="eyebrow">SIGN IN</p>
+                      <h2>Welcome back.</h2>
+                      <p className="auth-note">Enter your account details to continue to your family archive.</p>
+                    </div>
+                    <div className={'auth-copy' + (authMode === 'register' ? ' is-visible' : '')} aria-hidden={authMode !== 'register'}>
+                      <p className="eyebrow">REGISTER</p>
+                      <h2>Begin your archive.</h2>
+                      <p className="auth-note">Create an account to preserve your family history.</p>
+                    </div>
+                  </div>
+                  <div className={'auth-toggle ' + (authMode === 'register' ? 'is-register' : 'is-login')} role="group" aria-label="Account mode">
+                    <button type="button" aria-pressed={authMode === 'login'} className={authMode === 'login' ? 'auth-mode is-active' : 'auth-mode'} onClick={() => { setAuthMode('login'); setFeedback('') }}>Sign in</button>
+                    <button type="button" aria-pressed={authMode === 'register'} className={authMode === 'register' ? 'auth-mode is-active' : 'auth-mode'} onClick={() => { setAuthMode('register'); setFeedback('') }}>Register</button>
+                  </div>
                 </div>
-                <div className={'auth-toggle ' + (authMode === 'register' ? 'is-register' : 'is-login')}>
-                  <button
-                    type="button"
-                    className={authMode === 'login' ? 'auth-mode is-active' : 'auth-mode'}
-                    onClick={() => setAuthMode('login')}
-                  >
-                    Sign in
-                  </button>
-                  <button
-                    type="button"
-                    className={authMode === 'register' ? 'auth-mode is-active' : 'auth-mode'}
-                    onClick={() => setAuthMode('register')}
-                  >
-                    Register
-                  </button>
-                </div>
-              </div>
-              <form
-                className="auth-form"
-                onSubmit={async (event) => {
+                <form className="auth-form" onSubmit={async event => {
                   event.preventDefault()
-                  if (authMode === 'login') {
-                    await signIn(authForm.username, authForm.password)
-                  } else {
-                    await registerAccount(authForm.username, authForm.password, authForm.fullName)
-                  }
-                }}
-              >
-                {authMode === 'register' && (
-                  <label>
-                    Full name
-                    <input
-                      value={authForm.fullName}
-                      onChange={(event) => setAuthForm((current) => ({ ...current, fullName: event.target.value }))}
-                      required
-                    />
+                  if (authMode === 'login') await signIn(authForm.username, authForm.password)
+                  else await registerAccount(authForm.username, authForm.password, authForm.fullName)
+                }}>
+                  <label>Username
+                    <input autoComplete="username" value={authForm.username} onChange={event => setAuthForm(current => ({ ...current, username: event.target.value }))} required />
                   </label>
-                )}
-                <label>
-                  Username
-                  <input
-                    value={authForm.username}
-                    onChange={(event) => setAuthForm((current) => ({ ...current, username: event.target.value }))}
-                    required
-                  />
-                </label>
-                <label>
-                  Password
-                  <input
-                    type="password"
-                    value={authForm.password}
-                    onChange={(event) => setAuthForm((current) => ({ ...current, password: event.target.value }))}
-                    required
-                  />
-                </label>
-                <div className="actions auth-actions">
-                  <button type="submit" className="btn-primary full-width">
-                    {authMode === 'login' ? 'Sign In' : 'Create Account'}
-                  </button>
-                </div>
-              </form>
-              {feedback && <p className="feedback auth-feedback">{feedback}</p>}
+                  <label>Password
+                    <input type="password" autoComplete={authMode === 'register' ? 'new-password' : 'current-password'} value={authForm.password} onChange={event => setAuthForm(current => ({ ...current, password: event.target.value }))} required />
+                  </label>
+                  <div className="auth-extra-slot">
+                    <label className={'auth-extra-field' + (authMode === 'register' ? ' is-visible' : '')} inert={authMode !== 'register'} aria-hidden={authMode !== 'register'}>Full name
+                      <input autoComplete="name" value={authForm.fullName} onChange={event => setAuthForm(current => ({ ...current, fullName: event.target.value }))} required={authMode === 'register'} disabled={authMode !== 'register'} />
+                    </label>
+                    <div className={'auth-private-note' + (authMode === 'login' ? ' is-visible' : '')} aria-hidden={authMode !== 'login'}>
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
+                      <span>Private family archive.<small>Your family history stays within your account.</small></span>
+                    </div>
+                  </div>
+                  <div className="actions auth-actions"><button type="submit" className="btn-primary full-width">{authMode === 'login' ? 'Sign In' : 'Create Account'}</button></div>
+                </form>
+                <div className="auth-feedback-slot" aria-live="polite" aria-atomic="true">{feedback && <p className="feedback auth-feedback">{feedback}</p>}</div>
+              </div>
             </div>
           </div>
         </section>
