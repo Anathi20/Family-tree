@@ -50,10 +50,6 @@ export async function saveUserData(data) {
   return request('/userdata', { method: 'POST', body: data })
 }
 
-export async function googleSignIn(idToken) {
-  return request('/auth/google', { method: 'POST', body: { id_token: idToken } })
-}
-
 export function setAuthToken(token) {
   if (token) {
     window.localStorage.setItem('familyTree.authToken', token)
