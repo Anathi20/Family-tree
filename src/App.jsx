@@ -686,6 +686,8 @@ function App() {
   const treeDataRef = useRef({})
   const revisionRef = useRef(0)
   const saveBlockedRef = useRef(false)
+  const saveResultRef = useRef('saved')
+  const saveSequenceRef = useRef(0)
   const [saveState, setSaveState] = useState('saved')
   const [retrySave, setRetrySave] = useState(0)
   const [migrationNotice, setMigrationNotice] = useState(false)
@@ -730,20 +732,28 @@ function App() {
     treeDataRef.current = withActiveTree(treeDataRef.current, activeTreeId, currentTreeRecords())
     const payload = { schemaVersion: 2, familyTrees, activeTreeId, treeData: treeDataRef.current }
     const token = authToken
+    const sequence = ++saveSequenceRef.current
+    saveResultRef.current = 'saving'
     setSaveState('saving')
     saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(async () => {
-      if (saveBlockedRef.current || window.localStorage.getItem(authStorageKey) !== token) return
-      const result = await apiSaveUserData(payload, revisionRef.current)
+      if (saveBlockedRef.current) return
+      if (window.localStorage.getItem(authStorageKey) !== token) {
+        saveResultRef.current = 'conflict'
+        setSaveState('conflict')
+        return
+      }
+      const result = await apiSaveUserData(payload, revisionRef.current, token)
       if (window.localStorage.getItem(authStorageKey) !== token) return
       if (result?.success) {
         revisionRef.current = result.revision
-        setSaveState('saved')
-      } else if (result?.status === 409) {
+        if (sequence === saveSequenceRef.current) { saveResultRef.current = 'saved'; setSaveState('saved') }
+      } else if (result?.status === 409 || result?.status === 401) {
         saveBlockedRef.current = true
+        saveResultRef.current = 'conflict'
         setSaveState('conflict')
         setFeedback('Another session saved newer data. Your changes have not been saved. Keep this tab open to copy any unsaved details before reloading.')
       } else {
-        setSaveState('error')
+        if (sequence === saveSequenceRef.current) { saveResultRef.current = 'error'; setSaveState('error') }
         setFeedback('Changes could not be saved. Retry before leaving this page.')
       }
     })
@@ -789,6 +799,7 @@ function App() {
     const restored = migrateAccountData(data)
     revisionRef.current = revision
     saveBlockedRef.current = false
+    saveResultRef.current = 'saved'
     setSaveState('saved')
     treeDataRef.current = restored.treeData
     setFamilyTrees(restored.familyTrees)
@@ -840,10 +851,10 @@ function App() {
 
   async function signOut() {
     await saveQueueRef.current.catch(() => {})
-    if (saveBlockedRef.current || saveState === 'error') {
+    if (saveBlockedRef.current || saveResultRef.current !== 'saved') {
       if (!window.confirm('Some changes may be unsaved. Sign out anyway?')) return
     }
-    const result = await apiLogout()
+    const result = await apiLogout(authToken)
     if (!result?.success && result?.status !== 401) {
       setFeedback('Could not revoke your session on the server. Check your connection and retry logout.')
       return
@@ -853,9 +864,10 @@ function App() {
     treeDataRef.current = {}
     revisionRef.current = 0
     saveBlockedRef.current = false
+    saveResultRef.current = 'saved'
     setSaveState('saved')
     setMigrationNotice(false)
-    apiClearAuthToken()
+    if (window.localStorage.getItem(authStorageKey) === authToken) apiClearAuthToken()
     setAuthToken('')
     setAuthForm({ username: '', password: '', fullName: '' })
     const cleared = resetAppState()
