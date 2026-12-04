@@ -230,6 +230,75 @@ function HeritageIllustration({ className = '' }) {
   </svg>
 }
 
+// A living, original botanical illustration for the login panel.
+function createLivingTree() {
+  const branches = [], leaves = []
+  const jitter = (n) => { const v = Math.sin(n * 78.233 + 19.19) * 43758.5453; return v - Math.floor(v) }
+  function leaf(x, y, angle, size, seed) {
+    leaves.push({ x, y, angle, size, seed, shade: Math.floor(jitter(seed + 7) * 4) })
+  }
+  function grow(x, y, length, angle, depth, seed, level) {
+    const rad = angle * Math.PI / 180
+    const ex = x + Math.cos(rad) * length, ey = y + Math.sin(rad) * length
+    const curl = (jitter(seed) - .5) * length * .32
+    const cx = (x + ex) / 2 + curl, cy = (y + ey) / 2
+    branches.push({ d: 'M' + x + ' ' + y + ' Q' + cx + ' ' + cy + ' ' + ex + ' ' + ey, width: Math.max(.65, depth * .82), level, seed })
+    if (depth <= 2) {
+      for (const t of [.48, .85]) {
+        const px = (1-t)*(1-t)*x + 2*(1-t)*t*cx + t*t*ex
+        const py = (1-t)*(1-t)*y + 2*(1-t)*t*cy + t*t*ey
+        leaf(px, py, angle + (jitter(seed+t) > .5 ? 52 : -52), 6 + jitter(seed+t*10)*6, seed+t)
+      }
+    }
+    if (!depth) { leaf(ex, ey, angle, 7+jitter(seed)*5, seed); return }
+    const spread = 24 + jitter(seed+3)*20
+    grow(ex, ey, length*(.67+jitter(seed+4)*.12), Math.max(-165, angle-spread), depth-1, seed*2+1, level+1)
+    grow(ex, ey, length*(.67+jitter(seed+5)*.12), Math.min(-15, angle+spread), depth-1, seed*2+2, level+1)
+  }
+  // Uneven crown, with branches rising from several points on the trunk.
+  ;[[300,255,69,-145,4,13],[302,237,83,-42,4,31],[298,210,74,-111,4,57],[302,186,66,-62,3,93],[300,162,49,-94,3,121]].forEach(args => grow(...args, 0))
+  const particles = Array.from({length:16}, (_,i)=>({ x:70+jitter(i+600)*460, y:40+jitter(i+900)*295, r: .8+jitter(i+22)*1.8, delay:-jitter(i+30)*15, duration:9+jitter(i+60)*9 }))
+  return {branches, leaves, particles}
+}
+
+const livingTree = createLivingTree()
+
+function LivingHeritageTree() {
+  const [paused, setPaused] = useState(false)
+  const [reduced, setReduced] = useState(() => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const update = () => setReduced(media.matches)
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+  return <div className={'living-tree-scene' + (paused || reduced ? ' is-paused' : '')}>
+    <svg className="living-tree-art" viewBox="0 0 600 410" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="living-trunk" x1="0" y1="1" x2="1" y2="0"><stop stopColor="#779b7c"/><stop offset=".52" stopColor="#d5e4c4"/><stop offset="1" stopColor="#b0caa4"/></linearGradient>
+        <radialGradient id="living-halo"><stop stopColor="#92b594" stopOpacity=".24"/><stop offset="1" stopColor="#92b594" stopOpacity="0"/></radialGradient>
+        <linearGradient id="living-ground"><stop stopColor="#a0bf99" stopOpacity="0"/><stop offset=".5" stopColor="#a0bf99" stopOpacity=".45"/><stop offset="1" stopColor="#a0bf99" stopOpacity="0"/></linearGradient>
+      </defs>
+      <ellipse className="living-halo" cx="300" cy="195" rx="277" ry="196" fill="url(#living-halo)"/>
+      <g stroke="#b2caa6" opacity=".15" strokeWidth=".8"><circle cx="300" cy="192" r="160"/><circle cx="300" cy="192" r="191" strokeDasharray="1 8"/></g>
+      <g stroke="url(#living-ground)" strokeWidth="1"><path d="M48 349H552"/><path d="M118 367H482" opacity=".5"/></g>
+      <g className="living-roots" stroke="#a6c39d" strokeLinecap="round">
+        {Array.from({length:9},(_,i)=>{const side=i%2===0?-1:1;const reach=45+i*13;return <path key={i} className="living-grow" pathLength="1" style={{'--grow-delay':(i*.07)+'s'}} d={'M300 323 Q'+(300+side*reach*.45)+' '+(341+i%3*6)+' '+(300+side*reach)+' '+(352+i%3*9)} strokeWidth={i<4?1.6:1} opacity={.78-i*.045}/>})}
+      </g>
+      <path className="living-trunk" d="M286 337 C301 301 287 277 295 251 C300 226 289 205 295 181 Q299 167 300 147 Q305 180 304 204 C305 231 313 253 307 282 Q304 312 319 338 Q302 330 286 337Z" fill="url(#living-trunk)" opacity=".84"/>
+      <path d="M299 331 Q301 298 300 265 Q306 228 300 174" stroke="#e0ecd4" strokeWidth=".9" opacity=".68"/>
+      <g stroke="#c0d8b1" strokeLinecap="round" strokeLinejoin="round">
+        {livingTree.branches.map((b,i)=><path key={i} className="living-grow" pathLength="1" style={{'--grow-delay':(.25+b.level*.19+(b.seed%7)*.04)+'s'}} d={b.d} strokeWidth={b.width} opacity={.9-b.level*.105}/>)}
+      </g>
+      <g className="living-foliage">
+        {livingTree.leaves.map((l,i)=><g key={i} transform={'translate('+l.x+' '+l.y+') rotate('+l.angle+')'}><g className="living-leaf" style={{'--leaf-delay':(-l.seed%13)+'s','--leaf-grow':(1.25+(i%11)*.065)+'s','--leaf-duration':(6+i%6)+'s'}}><path d={'M0 0 Q'+l.size*.55+' '+(-l.size*.48)+' '+l.size+' 0 Q'+l.size*.55+' '+(l.size*.48)+' 0 0Z'} fill={['#c1d6ad','#8cb396','#d9e7cb','#719e7d'][l.shade]} opacity=".86"/><path d={'M1 0H'+(l.size*.88)} stroke="#eff6df" strokeWidth=".4" opacity=".42"/></g></g>)}
+      </g>
+      <g>{livingTree.particles.map((p,i)=><circle key={i} className="living-mote" cx={p.x} cy={p.y} r={p.r} fill="#e1edd2" style={{'--mote-delay':p.delay+'s','--mote-duration':p.duration+'s'}}/>)}</g>
+    </svg>
+    {!reduced && <button className="living-motion-control" type="button" aria-label={paused?'Play botanical animation':'Pause botanical animation'} aria-pressed={paused} onClick={()=>setPaused(v=>!v)}>{paused?<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M5 3l8 5-8 5z"/></svg>:<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path stroke="currentColor" strokeWidth="1.6" d="M6 3v10M10 3v10"/></svg>}</button>}
+  </div>
+}
+
 function NavGlyph({ name }) {
   const paths = {
     overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
@@ -2090,7 +2159,7 @@ function App() {
               <div className="auth-art-inner">
                 <p className="eyebrow">A PRIVATE FAMILY ARCHIVE</p>
                 <h2>Know your roots.<br/><em>Keep your story.</em></h2>
-                <HeritageIllustration className="auth-engraving"/>
+                <LivingHeritageTree/>
                 <p className="auth-note">A place for the people who came before us, and the generations still to come.</p>
               </div>
               <div className="auth-art-footer"><span>EST. FOR GENERATIONS</span><span>01 — THE FAMILY ARCHIVE</span></div>
