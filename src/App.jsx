@@ -195,6 +195,26 @@ function getRelatedPersonIds(personId, relationships) {
   return Array.from(relatedIds)
 }
 
+function HeritageMark({ className = '' }) {
+  return <svg className={className} width="40" height="40" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+    <circle cx="20" cy="20" r="18.5" stroke="currentColor" strokeWidth="1"/>
+    <path d="M20 32V10M20 24C13 24 9 20 9 14C15 14 20 18 20 24ZM20 19C27 19 31 15 31 9C25 9 20 13 20 19ZM20 29C27 29 30 26 31 22C25 22 22 25 20 29Z" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+}
+
+function NavGlyph({ name }) {
+  const paths = {
+    overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+    tree: 'M12 5v6M5 16v-4h14v4M12 11v5M9 2h6v4H9zM2 16h6v6H2zM9 16h6v6H9zM16 16h6v6h-6z',
+    members: 'M15 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM21 21v-2a4 4 0 0 0-3-3.9M16 3.2a4 4 0 0 1 0 7.6',
+    events: 'M3 6h18v15H3zM3 10h18M7 3v6M17 3v6M7 14h4M7 17h8',
+    clan: 'M12 21c-3-2-6-3-10-3V4c4 0 7 1 10 3 3-2 6-3 10-3v14c-4 0-7 1-10 3zM12 7v14',
+    invitations: 'M3 5h18v14H3zM3 6l9 7 9-7',
+    settings: 'M4 7h16M4 17h16M8 4v6M16 14v6',
+  }
+  return <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name] || paths.overview}/></svg>
+}
+
 function App() {
   const initialAppState = loadInitialAppState()
   const [currentUser, setCurrentUser] = useState(null)
@@ -234,6 +254,7 @@ function App() {
   const [notificationLog, setNotificationLog] = useState([])
 
   const [activeTab, setActiveTab] = useState('tree')
+  const [memberQuery, setMemberQuery] = useState('')
   const [selectedPersonId, setSelectedPersonId] = useState('')
   const [treeZoom, setTreeZoom] = useState(1)
   const [collapsed, setCollapsed] = useState({})
@@ -424,6 +445,7 @@ function App() {
     setHistoryStack([])
     setCollapsed({})
     setSearch('')
+    setMemberQuery('')
     setTreeZoom(1)
     setFocusRequest(null)
     setRelationForm({ otherId: '', kind: 'parent', mode: 'biological' })
@@ -1849,9 +1871,11 @@ function App() {
   }
 
   const tabs = [
+    { id: 'overview', label: 'Overview' },
     { id: 'tree', label: 'Family Tree' },
-    { id: 'events', label: 'Life Events' },
-    { id: 'clan', label: 'Clan Names' },
+    { id: 'members', label: 'Family Members' },
+    { id: 'events', label: 'Life & Memories' },
+    { id: 'clan', label: 'Heritage & Clans' },
     { id: 'invitations', label: 'Invitations' },
     { id: 'settings', label: 'Settings' },
   ]
@@ -1859,9 +1883,9 @@ function App() {
   const authHighlights =
     authMode === 'login'
       ? [
-          'Private family archive',
-          'Fast access to your saved trees',
-          'Sign in with your username and password',
+          'Preserve the stories that make you who you are',
+          'Trace your roots across generations',
+          'Keep your family history in one place',
         ]
       : [
           'Create a secure family archive',
@@ -1888,8 +1912,9 @@ function App() {
         <section className="auth-shell auth-shell--login">
           <div className="auth-card auth-card--login">
             <aside className="auth-hero">
-              <p className="eyebrow">Family Tree Access</p>
-              <h2>{authMode === 'login' ? 'Welcome back to your family story' : 'Create a home for your family history'}</h2>
+              <div className="auth-brand"><HeritageMark /><span>Ubani Ka Bani</span></div>
+              <p className="eyebrow">ROOTED IN HERITAGE</p>
+              <h2>Every family has <em>a story.</em></h2>
               <p className="auth-note">
                 {authMode === 'login'
                   ? 'Sign in to continue where you left off and keep your tree moving forward.'
@@ -1905,11 +1930,12 @@ function App() {
               </div>
               <div className="auth-hero-card">
                 <span className="auth-hero-label">Private workspace</span>
-                <strong>Keep relatives, photos, and events in one place.</strong>
-                <p>Designed to feel calm, personal, and quick to use on any screen.</p>
+                <strong>Remember where you come from.</strong>
+                <p>Preserve the people, places and stories that connect generations.</p>
               </div>
             </aside>
             <div className="auth-panel">
+              <div className="auth-panel-kicker">Your family. Your legacy.</div>
               <div className="auth-head">
                 <div>
                   <p className="eyebrow">{authMode === 'login' ? 'Sign in' : 'Register'}</p>
@@ -1996,7 +2022,8 @@ function App() {
           <div className="auth-card">
             <div className="auth-head">
               <div>
-                <p className="eyebrow">Family Tree Selection</p>
+                <div className="chooser-brand"><HeritageMark /><span>Ubani Ka Bani</span></div>
+                <p className="eyebrow">YOUR FAMILY ARCHIVE</p>
                 <h2>Choose or create a family tree</h2>
                 <p className="auth-note">
                   Select an existing family tree or create a new one before you manage your tree.
@@ -2082,68 +2109,66 @@ function App() {
     )
   }
 
+  const pageInfo = {
+    overview: ['Your family legacy', 'A living record of the people and stories that connect you.'],
+    tree: ['Family tree', 'Explore your roots, trace relationships and connect generations.'],
+    members: ['Family members', 'Find the people who make up your family story.'],
+    events: ['Life & memories', 'Preserve the milestones and memories that matter.'],
+    clan: ['Heritage & clans', 'Honour your origins, clan names and ancestral stories.'],
+    invitations: ['Family access', 'Manage invitation records, linked trees and profile photographs.'],
+    settings: ['Settings', 'Manage reminders, preferences and activity history.'],
+  }[activeTab] || ['Family tree', 'Explore your family history.']
+  const directoryPeople = people.filter(p => [fullName(p), p.maidenSurname, p.email].some(value => String(value || '').toLowerCase().includes(memberQuery.trim().toLowerCase())))
+  const statusText = ({ saved: 'All changes saved', saving: 'Saving…', error: 'Unsaved changes', conflict: 'Save conflict — preserve edits before reload' })[saveState]
+
   return (
-    <main className="app-shell">
-      <header className="hero">
-        <div>
-          <p className="eyebrow">Your family heritage</p>
-          <h1>{APP_NAME}</h1>
-          <p className="subcopy">
-            {familyTree.name}: unlimited generations, culturally aware lineage records, and direct publishing for one owner.
-          </p>
+    <div className="workspace-shell">
+      <aside className="workspace-sidebar">
+        <div className="workspace-brand"><HeritageMark /><div><span>Ubani Ka Bani</span><small>THE FAMILY ARCHIVE</small></div></div>
+        <div className="workspace-tree"><span className="eyebrow">CURRENT FAMILY</span><strong>{familyTree.name}</strong><button type="button" onClick={() => setShowTreeChooser(true)}>Switch family tree <span aria-hidden="true">⌄</span></button></div>
+        <nav className="tabs" aria-label="Main sections">
+          {tabs.map(tab => <button key={tab.id} type="button" aria-current={activeTab === tab.id ? 'page' : undefined} className={activeTab === tab.id ? 'tab is-active' : 'tab'} onClick={() => { setActiveTab(tab.id); setFeedback('') }}><NavGlyph name={tab.id}/><span>{tab.label}</span></button>)}
+        </nav>
+        <div className="sidebar-footer">
+          <div className="sidebar-account"><span className="account-avatar">{(currentUser?.fullName || 'U').split(/\s+/).slice(0,2).map(word => word[0]).join('')}</span><div><strong>{currentUser?.fullName || activeUser.fullName}</strong><small>Tree owner</small></div></div>
+          <button type="button" className="sidebar-logout" onClick={signOut}>Sign out <span aria-hidden="true">↗</span></button>
         </div>
-        <div className="hero-meta">
-          <div className="timezone">Owner: {currentUser?.fullName || activeUser.fullName}</div>
-          <div className="timezone">Timezone: {familyTree.timezone}</div>
-          <div role="status" className="timezone">{({saved: "All changes saved", saving: "Saving…", error: "Unsaved changes", conflict: "Save conflict — reload after preserving edits"})[saveState]}</div>
-          {saveState === "error" && <button type="button" className="btn-ghost" onClick={() => setRetrySave(n => n + 1)}>Retry save</button>}
-          <button type="button" className="btn-ghost" onClick={() => setShowTreeChooser(true)}>Switch family tree</button>
-          <button type="button" className="btn-ghost" onClick={signOut}>
-            Logout
-          </button>
-        </div>
-      </header>
+      </aside>
+      <main className="app-shell workspace-main">
+        <header className="workspace-topbar"><span className="workspace-breadcrumb">{familyTree.name} <span aria-hidden="true">/</span> {tabs.find(t => t.id === activeTab)?.label}</span><div className="workspace-save"><span role="status" className={'save-pill save-' + saveState}><i/>{statusText}</span>{saveState === 'error' && <button type="button" className="btn-ghost" onClick={() => setRetrySave(n => n + 1)}>Retry save</button>}</div></header>
+        <section className="hero">
+          <div><p className="eyebrow">YOUR FAMILY · YOUR LEGACY</p><h1>{pageInfo[0]}</h1><p className="subcopy">{pageInfo[1]}</p></div>
+          {(activeTab === 'tree' || activeTab === 'members' || activeTab === 'overview') && <button className="btn-primary" type="button" onClick={() => setShowAddPersonModal(true)}>+ Add family member</button>}
+        </section>
 
-      <section className="stats-row">
-        <article className="stat-card">
-          <h3>{dashboardStats.totalPeople}</h3>
-          <p>People on tree</p>
-        </article>
-        <article className="stat-card">
-          <h3>{dashboardStats.invites}</h3>
-          <p>Open invitations</p>
-        </article>
-        <article className="stat-card">
-          <h3>
-            {dashboardStats.living}/{dashboardStats.deceased}
-          </h3>
-          <p>Living / Deceased</p>
-        </article>
-        <article className="stat-card">
-          <h3>{lifeEvents.length}</h3>
-          <p>Published events</p>
-        </article>
-      </section>
+        {feedback && <p className="feedback" role="status">{feedback}</p>}
 
-      <nav className="tabs" aria-label="Main sections">
-        {tabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            className={activeTab === tab.id ? 'tab is-active' : 'tab'}
-            onClick={() => setActiveTab(tab.id)}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </nav>
+        {activeTab === 'overview' && <>
+          <section className="overview-feature"><div><p className="eyebrow">CONNECTED THROUGH GENERATIONS</p><h2>Where our roots<br/>become our story.</h2><p>Explore the family tree, discover the connections between relatives and preserve your family history for the generations to come.</p><button className="btn-primary" type="button" onClick={() => setActiveTab('tree')}>Explore the family tree ↗</button></div><div className="overview-emblem"><HeritageMark/></div></section>
+          <section className="stats-row" aria-label="Family statistics">
+            <article className="stat-card"><span className="eyebrow">FAMILY MEMBERS</span><h3>{dashboardStats.totalPeople}</h3><p>Recorded relatives</p></article>
+            <article className="stat-card"><span className="eyebrow">GENERATIONS</span><h3>{allGenerations.length}</h3><p>Recorded lineage</p></article>
+            <article className="stat-card"><span className="eyebrow">LIFE EVENTS</span><h3>{lifeEvents.length}</h3><p>Preserved milestones</p></article>
+            <article className="stat-card"><span className="eyebrow">INVITATIONS</span><h3>{dashboardStats.invites}</h3><p>Pending records</p></article>
+          </section>
+          <section className="overview-shortcuts">
+            {[['members','Family members','Explore profiles and family connections.'],['clan','Our heritage','Preserve clan names and ancestral origins.'],['events','Life & memories','Record the milestones that shape your story.']].map(([key,title,description]) => <button type="button" key={key} className="overview-shortcut" onClick={() => setActiveTab(key)}><NavGlyph name={key}/><h3>{title}</h3><p>{description}</p><span>Explore ↗</span></button>)}
+          </section>
+        </>}
 
-      {feedback && <p className="feedback">{feedback}</p>}
+        {activeTab === 'members' && <section className="panel member-directory">
+          <div className="directory-head"><div><h2>All relatives</h2><p className="muted">{directoryPeople.length} of {people.length} family members</p></div><label>Find a relative<input type="search" value={memberQuery} onChange={event => setMemberQuery(event.target.value)} placeholder="Search by name…"/></label></div>
+          {!directoryPeople.length && <div className="empty-state">No family members match. Add a relative or change your search.</div>}
+          <div className="directory-grid">{directoryPeople.map(person => {
+            const photo = photos.find(item => item.id === person.profilePhotoId && item.status === 'approved')
+            return <article className="directory-person" key={person.id}><div className="avatar-wrap">{photo ? <img src={photo.sourceUrl} alt=""/> : <span>{initials(person)}</span>}</div><h3>{fullName(person)}</h3><p>{person.deceased ? 'In remembrance' : 'Living'}{person.dateOfBirthYearEstimate ? ' · Born c. ' + person.dateOfBirthYearEstimate : ''}</p><div className="actions"><button type="button" className="btn-ghost" onClick={() => { setActiveTab('tree'); focusPerson(person.id) }}>View in tree</button><button type="button" className="btn-ghost" onClick={() => openEditPersonModal(person)}>Edit profile</button></div></article>
+          })}</div>
+        </section>}
 
       {activeTab === 'tree' && (
         <section className="panel tree-panel">
           <div className="panel-head">
-            <h2>Interactive Family Tree</h2>
+            <div className="tree-heading"><p className="eyebrow">LINEAGE WORKSPACE</p><h2>Explore generations</h2><p className="muted">{people.length} members · {allGenerations.length} generations</p></div>
             <div className="toolbar">
               <label>
                 Search
@@ -2173,7 +2198,7 @@ function App() {
                 <button type="button" className="btn-ghost" onClick={fitTree}>Fit tree</button>
                 <button type="button" className="btn-ghost" onClick={() => adjustZoom(1)}>Reset zoom</button>
                 <button type="button" className="btn-primary" onClick={() => setShowAddPersonModal(true)}>
-                  Add New Person
+                  + Add person
                 </button>
                 <button type="button" className="btn-ghost" onClick={undoLastChange} disabled={historyStack.length === 0}>
                   Undo
@@ -2313,7 +2338,8 @@ function App() {
 
             {selectedPerson && (
               <aside className="profile-panel">
-                <h3>{fullName(selectedPerson)}</h3>
+                <p className="eyebrow">MEMBER PROFILE</p>
+                <div className="profile-identity"><div className="avatar-wrap">{photos.find(p => p.id === selectedPerson.profilePhotoId && p.status === 'approved') ? <img src={photos.find(p => p.id === selectedPerson.profilePhotoId && p.status === 'approved').sourceUrl} alt=""/> : <span>{initials(selectedPerson)}</span>}</div><h3>{fullName(selectedPerson)}</h3></div>
                 <button type="button" className="btn-ghost" onClick={() => openEditPersonModal(selectedPerson)}>
                   Edit Card
                 </button>
@@ -3646,7 +3672,8 @@ function App() {
           </article>
         </section>
       )}
-    </main>
+      </main>
+    </div>
   )
 }
 
