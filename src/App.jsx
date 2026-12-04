@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { emptyTreeData, migrateAccountData, withActiveTree } from './treeData.js'
-import { login as apiLogin, register as apiRegister, getUserData as apiGetUserData, saveUserData as apiSaveUserData, setAuthToken as apiSetAuthToken, clearAuthToken as apiClearAuthToken } from './api.js'
+import { login as apiLogin, register as apiRegister, getUserData as apiGetUserData, saveUserData as apiSaveUserData, logout as apiLogout, setAuthToken as apiSetAuthToken, clearAuthToken as apiClearAuthToken } from './api.js'
 
 const INVITE_EXPIRY_DAYS = 14
 const DEFAULT_TIMEZONE = 'Africa/Johannesburg'
@@ -838,7 +838,16 @@ function App() {
     return true
   }
 
-  function signOut() {
+  async function signOut() {
+    await saveQueueRef.current.catch(() => {})
+    if (saveBlockedRef.current || saveState === 'error') {
+      if (!window.confirm('Some changes may be unsaved. Sign out anyway?')) return
+    }
+    const result = await apiLogout()
+    if (!result?.success && result?.status !== 401) {
+      setFeedback('Could not revoke your session on the server. Check your connection and retry logout.')
+      return
+    }
     setCurrentUser(null)
     setShowTreeChooser(false)
     treeDataRef.current = {}
