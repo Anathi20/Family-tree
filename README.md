@@ -112,3 +112,6 @@ For production, add:
 
 ## Authentication migration
 Google sign-in is disabled. Existing username/password accounts are unchanged. Existing Google-only accounts retain their database records, but require a verified account-recovery/migration process before their users can sign in again. Do not overwrite or delete their records.
+
+## Tree data v2 and sessions
+Each account now stores a map of records keyed by tree ID. Legacy unscoped records are preserved together in the last active tree (or a recovered tree when no tree exists); the prior schema cannot identify which tree each record originally belonged to. Make a MongoDB backup before deployment. Login upgrades existing local SHA-256 password hashes to salted scrypt after password verification. New sessions expire after seven days, and a new sign-in rotates the single active session. Existing sessions must sign in again. Saves use an optimistic revision check; frontend and backend must be deployed together. Cross-account tree sharing is not yet implemented.
