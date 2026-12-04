@@ -79,13 +79,13 @@ Important deployment note:
 Recommended setup:
 1. Initialize git in this folder, create a GitHub repo, and push the code.
 2. Create a MongoDB Atlas cluster and copy the connection string.
-3. Deploy the backend separately to a persistent host and set `MONGODB_URI` plus `GOOGLE_CLIENT_ID`.
+3. Deploy the backend separately to a persistent host and set `MONGODB_URI`.
 4. Set `VITE_API_URL` in Vercel to the deployed backend API base, for example `https://your-backend.example.com/api`.
 5. Import the GitHub repo into Vercel and deploy the frontend.
 
 Environment variables:
-- Frontend: `VITE_API_URL`, `VITE_GOOGLE_CLIENT_ID`
-- Backend: `MONGODB_URI`, `MONGODB_DB_NAME`, `GOOGLE_CLIENT_ID`, `PORT`
+- Frontend: `VITE_API_URL`
+- Backend: `MONGODB_URI`, `MONGODB_DB_NAME`, `ALLOWED_ORIGINS`, `PORT`
 
 Local development:
 - Frontend: `npm run dev`
@@ -109,3 +109,6 @@ For production, add:
 - image storage and moderation services
 - permission enforcement server-side (including future admin/member roles)
 - persistent audit and notification pipelines
+
+## Authentication migration
+Google sign-in is disabled. Existing username/password accounts are unchanged. Existing Google-only accounts retain their database records, but require a verified account-recovery/migration process before their users can sign in again. Do not overwrite or delete their records.
