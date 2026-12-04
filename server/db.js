@@ -9,6 +9,8 @@ const userSchema = new mongoose.Schema(
     fullName: { type: String, required: true, trim: true },
     provider: { type: String, required: true, enum: ['local', 'google'] },
     token: { type: String, required: true, unique: true, index: true },
+    tokenExpiresAt: { type: Date, default: null },
+    revision: { type: Number, default: 0 },
     data: { type: mongoose.Schema.Types.Mixed, default: {} },
     createdAt: { type: Date, default: () => new Date() },
     updatedAt: { type: Date, default: () => new Date() },
@@ -40,7 +42,36 @@ export async function initDb() {
 }
 
 export function hashPassword(password) {
-  return crypto.createHash('sha256').update(password).digest('hex')
+  const salt = crypto.randomBytes(16).toString('hex')
+  return 'scrypt:' + salt + ':' + crypto.scryptSync(password, salt, 64, { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 }).toString('hex')
+}
+
+export function verifyPassword(password, stored) {
+  if (typeof stored !== 'string') return false
+  if (/^[a-f0-9]{64}$/.test(stored)) {
+    const legacy = crypto.createHash('sha256').update(password).digest()
+    return crypto.timingSafeEqual(legacy, Buffer.from(stored, 'hex'))
+  }
+  const [scheme, salt, digest] = stored.split(':')
+  if (scheme !== 'scrypt' || !/^[a-f0-9]{32}$/.test(salt || '') || !/^[a-f0-9]{128}$/.test(digest || '')) return false
+  const computed = crypto.scryptSync(password, salt, 64, { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 })
+  return crypto.timingSafeEqual(computed, Buffer.from(digest, 'hex'))
+}
+
+function sessionExpiry() {
+  return new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+}
+
+export async function rotateSession(user, password) {
+  const token = generateToken()
+  const patch = { token, tokenExpiresAt: sessionExpiry() }
+  if (!user.passwordHash.startsWith('scrypt:')) patch.passwordHash = hashPassword(password)
+  await User.updateOne({ id: user.id }, { $set: patch })
+  return token
+}
+
+export async function revokeSession(userId, token) {
+  await User.updateOne({ id: userId, token }, { $set: { token: generateToken(), tokenExpiresAt: new Date(0) } })
 }
 
 export function generateToken() {
@@ -54,7 +85,7 @@ export async function getUserByUsername(username) {
 
 export async function getUserByToken(token) {
   await initDb()
-  return User.findOne({ token }).lean()
+  return User.findOne({ token, provider: 'local', tokenExpiresAt: { $gt: new Date() } }).lean()
 }
 
 export async function createUser({ id, username, passwordHash, fullName, provider, token, createdAt }) {
@@ -66,6 +97,8 @@ export async function createUser({ id, username, passwordHash, fullName, provide
     fullName: fullName.trim(),
     provider,
     token,
+    tokenExpiresAt: sessionExpiry(),
+    revision: 0,
     createdAt: createdAt ? new Date(createdAt) : new Date(),
     updatedAt: createdAt ? new Date(createdAt) : new Date(),
     data: {},
@@ -79,9 +112,10 @@ export async function getUserData(userId) {
   return user ? user.data || {} : null
 }
 
-export async function upsertUserData(userId, data) {
+export async function upsertUserData(userId, data, revision, token) {
   await initDb()
   const now = new Date()
-  await User.updateOne({ id: userId }, { $set: { data, updatedAt: now } })
-  return { userId, updatedAt: now.toISOString() }
+  const filter = { id: userId, token, tokenExpiresAt: { $gt: now }, ...(revision === 0 ? { $or: [{ revision: 0 }, { revision: { $exists: false } }] } : { revision }) }
+  const result = await User.updateOne(filter, { $set: { data, updatedAt: now }, $inc: { revision: 1 } })
+  return result.matchedCount ? { revision: revision + 1 } : null
 }

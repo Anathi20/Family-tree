@@ -1,30 +1,9 @@
-@import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Source+Sans+3:wght@400;500;600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,500&family=Manrope:wght@400;500;600;700&display=swap');
 
-:root {
-  color: #1f1c1c;
-}
-
-* {
-  box-sizing: border-box;
-}
-
-body {
-  margin: 0;
-  font-family: 'Source Sans 3', Tahoma, Geneva, Verdana, sans-serif;
-  color: #1f1c1c;
-  background: radial-gradient(circle at 14% 8%, #f7d8b7 0%, transparent 18%),
-    radial-gradient(circle at 90% 14%, #efd5bc 0%, transparent 24%),
-    #ece4d9;
-  min-height: 100vh;
-}
-
-h1,
-h2,
-h3,
-h4 {
-  font-family: 'Fraunces', Georgia, 'Times New Roman', serif;
-}
-
-#root {
-  min-height: 100vh;
-}
+:root { color: #172b21; font-synthesis: none; text-rendering: optimizeLegibility; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: 'Manrope', system-ui, sans-serif; color: #172b21; background: #f6f8f5; min-height: 100vh; }
+h1,h2,h3,h4 { font-family: 'Cormorant Garamond', Georgia, 'Times New Roman', serif; font-weight: 600; }
+button,input,select,textarea { font-family: inherit; }
+#root { min-height: 100vh; }
+::selection { background: #d6e8d7; color: #123b2a; }

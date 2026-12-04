@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
-import { login as apiLogin, register as apiRegister, getUserData as apiGetUserData, saveUserData as apiSaveUserData, googleSignIn, setAuthToken as apiSetAuthToken, clearAuthToken as apiClearAuthToken } from './api.js'
+import { buildGenerations, groupGenerationPeople, validateRelationshipChanges, possibleDuplicates } from './treeEngine.js'
+import { emptyTreeData, migrateAccountData, withActiveTree } from './treeData.js'
+import { login as apiLogin, register as apiRegister, getUserData as apiGetUserData, saveUserData as apiSaveUserData, logout as apiLogout, setAuthToken as apiSetAuthToken, clearAuthToken as apiClearAuthToken } from './api.js'
 
 const INVITE_EXPIRY_DAYS = 14
 const DEFAULT_TIMEZONE = 'Africa/Johannesburg'
@@ -9,7 +11,6 @@ const CURRENT_USER = {
   id: 'u-owner',
   fullName: 'Tree Owner',
 }
-const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || ''
 
 function id(prefix) {
   return `${prefix}-${Math.random().toString(36).slice(2, 8)}-${Date.now()}`
@@ -26,8 +27,9 @@ function calculateAge(dateOfBirth, dateOfDeath, dateOfBirthYearEstimate) {
   const end = toDate(dateOfDeath) || new Date()
 
   if (!birth) {
+    if (dateOfBirthYearEstimate == null || String(dateOfBirthYearEstimate).trim() === '') return null
     const estimatedYear = Number(dateOfBirthYearEstimate)
-    if (!Number.isFinite(estimatedYear)) return null
+    if (!Number.isInteger(estimatedYear) || estimatedYear < 1 || estimatedYear > end.getFullYear()) return null
     const ageFromYear = end.getFullYear() - estimatedYear
     return ageFromYear >= 0 ? ageFromYear : null
   }
@@ -74,26 +76,6 @@ const seedPhotos = []
 
 const authStorageKey = 'familyTree.authToken'
 
-function hashPassword(password) {
-  let hash = 0
-  for (let i = 0; i < password.length; i += 1) {
-    hash = (hash << 5) - hash + password.charCodeAt(i)
-    hash |= 0
-  }
-  return hash.toString(36)
-}
-
-function decodeJwt(token) {
-  if (!token) return null
-  const [, payload] = token.split('.')
-  if (!payload) return null
-  try {
-    return JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')))
-  } catch {
-    return null
-  }
-}
-
 function getInitialAuthToken() {
   if (typeof window === 'undefined') return ''
   return window.localStorage.getItem(authStorageKey) || ''
@@ -135,6 +117,7 @@ function isExpired(expiresAt) {
 function nextBirthday(person) {
   if (!person.dateOfBirth || person.deceased) return null
   const today = new Date()
+  today.setHours(0, 0, 0, 0)
   const birth = toDate(person.dateOfBirth)
   if (!birth) return null
   const next = new Date(today.getFullYear(), birth.getMonth(), birth.getDate())
@@ -197,362 +180,6 @@ function isChildOfSpousePair(personId, relationships) {
   return false
 }
 
-function buildGenerations(people, relationships, collapsedMap) {
-  const parentRelationships = relationships.filter((relationship) => relationship.type === 'parent')
-  const spouseRelationships = relationships.filter((relationship) => relationship.type === 'spouse')
-  const allPersonIds = people.map((person) => person.id)
-
-  if (allPersonIds.length === 0) return []
-
-  // Union-Find for spouse components so spouses always share the same generation variable.
-  const parent = new Map(allPersonIds.map((idValue) => [idValue, idValue]))
-
-  function find(idValue) {
-    const currentParent = parent.get(idValue)
-    if (currentParent !== idValue) {
-      const root = find(currentParent)
-      parent.set(idValue, root)
-      return root
-    }
-    return idValue
-  }
-
-  function union(a, b) {
-    const rootA = find(a)
-    const rootB = find(b)
-    if (rootA !== rootB) {
-      parent.set(rootB, rootA)
-    }
-  }
-
-  spouseRelationships.forEach((relationship) => {
-    union(relationship.personAId, relationship.personBId)
-  })
-
-  const membersByRoot = new Map()
-  allPersonIds.forEach((idValue) => {
-    const root = find(idValue)
-    if (!membersByRoot.has(root)) membersByRoot.set(root, [])
-    membersByRoot.get(root).push(idValue)
-  })
-
-  const generationByRoot = new Map(Array.from(membersByRoot.keys()).map((root) => [root, 1]))
-  const hasRecordedParentById = new Map(allPersonIds.map((personId) => [personId, false]))
-  parentRelationships.forEach((relationship) => {
-    hasRecordedParentById.set(relationship.childId, true)
-  })
-
-  let changed = true
-  while (changed) {
-    changed = false
-
-    // Parent-first normalization (constrained): lift only root-like parent components so untouched branches stay fixed.
-    parentRelationships.forEach((relationship) => {
-      const parentRoot = find(relationship.parentId)
-      const childRoot = find(relationship.childId)
-      if (parentRoot === childRoot) return
-
-      const parentComponentMembers = membersByRoot.get(parentRoot) || [relationship.parentId]
-      const isRootLikeComponent = parentComponentMembers.every((memberId) => !hasRecordedParentById.get(memberId))
-      if (!isRootLikeComponent) return
-
-      const parentGeneration = generationByRoot.get(parentRoot) ?? 1
-      const childGeneration = generationByRoot.get(childRoot) ?? 1
-      const targetParentGeneration = Math.max(1, childGeneration - 1)
-
-      if (parentGeneration > targetParentGeneration) {
-        generationByRoot.set(parentRoot, targetParentGeneration)
-        changed = true
-      }
-    })
-
-    // Parent->child constraints at component level.
-    parentRelationships.forEach((relationship) => {
-      const parentRoot = find(relationship.parentId)
-      const childRoot = find(relationship.childId)
-      if (parentRoot === childRoot) return
-
-      const parentGeneration = generationByRoot.get(parentRoot) ?? 1
-      const childGeneration = generationByRoot.get(childRoot) ?? 1
-      const targetChildGeneration = parentGeneration + 1
-
-      if (childGeneration < targetChildGeneration) {
-        generationByRoot.set(childRoot, targetChildGeneration)
-        changed = true
-      }
-    })
-
-    // Sibling normalization: children of the same parent sit on one row.
-    const childrenByParent = new Map()
-    parentRelationships.forEach((relationship) => {
-      if (!childrenByParent.has(relationship.parentId)) childrenByParent.set(relationship.parentId, [])
-      childrenByParent.get(relationship.parentId).push(relationship.childId)
-    })
-
-    childrenByParent.forEach((childIds, parentId) => {
-      if (childIds.length < 2) return
-      const parentRoot = find(parentId)
-      const parentGeneration = generationByRoot.get(parentRoot) ?? 1
-
-      const targetSiblingGeneration = Math.max(
-        parentGeneration + 1,
-        ...childIds.map((childId) => generationByRoot.get(find(childId)) ?? parentGeneration + 1),
-      )
-
-      childIds.forEach((childId) => {
-        const childRoot = find(childId)
-        const currentGeneration = generationByRoot.get(childRoot) ?? 1
-        if (currentGeneration < targetSiblingGeneration) {
-          generationByRoot.set(childRoot, targetSiblingGeneration)
-          changed = true
-        }
-      })
-    })
-
-    // Strict sibling normalization: children with the exact same two parents must share one row.
-    const parentIdsByChild = new Map()
-    parentRelationships.forEach((relationship) => {
-      if (!parentIdsByChild.has(relationship.childId)) parentIdsByChild.set(relationship.childId, new Set())
-      parentIdsByChild.get(relationship.childId).add(relationship.parentId)
-    })
-
-    const childrenByTwoParentKey = new Map()
-    parentIdsByChild.forEach((parentIdsSet, childId) => {
-      const parentIds = [...parentIdsSet].sort()
-      if (parentIds.length !== 2) return
-      const key = `${parentIds[0]}|${parentIds[1]}`
-      if (!childrenByTwoParentKey.has(key)) {
-        childrenByTwoParentKey.set(key, { parentIds, childIds: [] })
-      }
-      childrenByTwoParentKey.get(key).childIds.push(childId)
-    })
-
-    childrenByTwoParentKey.forEach(({ parentIds, childIds }) => {
-      if (childIds.length < 2) return
-
-      const maxParentGeneration = Math.max(
-        generationByRoot.get(find(parentIds[0])) ?? 1,
-        generationByRoot.get(find(parentIds[1])) ?? 1,
-      )
-
-      const targetSiblingGeneration = Math.max(
-        maxParentGeneration + 1,
-        ...childIds.map((childId) => generationByRoot.get(find(childId)) ?? maxParentGeneration + 1),
-      )
-
-      childIds.forEach((childId) => {
-        const childRoot = find(childId)
-        const currentGeneration = generationByRoot.get(childRoot) ?? 1
-        if (currentGeneration < targetSiblingGeneration) {
-          generationByRoot.set(childRoot, targetSiblingGeneration)
-          changed = true
-        }
-      })
-    })
-  }
-
-  const generationById = new Map()
-  allPersonIds.forEach((idValue) => {
-    generationById.set(idValue, generationByRoot.get(find(idValue)) ?? 1)
-  })
-
-  const generationMap = new Map()
-  const peopleById = new Map(people.map((person) => [person.id, person]))
-  const peopleOrderIndex = new Map(people.map((person, index) => [person.id, index]))
-
-  function birthOrderValue(personId) {
-    const person = peopleById.get(personId)
-    if (!person) return Number.POSITIVE_INFINITY
-
-    if (person.dateOfBirth) {
-      const date = new Date(person.dateOfBirth)
-      if (!Number.isNaN(date.getTime())) return date.getTime()
-    }
-
-    if (person.dateOfBirthYearEstimate) {
-      const year = Number(person.dateOfBirthYearEstimate)
-      if (!Number.isNaN(year)) return new Date(year, 0, 1).getTime()
-    }
-
-    return Number.POSITIVE_INFINITY
-  }
-
-  allPersonIds.forEach((personId) => {
-    const generation = generationById.get(personId) ?? 1
-    if (!generationMap.has(generation)) {
-      generationMap.set(generation, [])
-    }
-    generationMap.get(generation).push(personId)
-  })
-
-  const generationEntries = Array.from(generationMap.entries()).sort((a, b) => a[0] - b[0])
-  const orderedGenerationIds = new Map()
-
-  generationEntries.forEach(([generation, peopleIds], index) => {
-    if (index === 0) {
-      orderedGenerationIds.set(generation, [...peopleIds])
-      return
-    }
-
-    const previousGeneration = generationEntries[index - 1][0]
-    const previousIds = orderedGenerationIds.get(previousGeneration) || []
-    const previousIndex = new Map(previousIds.map((idValue, position) => [idValue, position]))
-    const allPreviousIds = generationEntries
-      .slice(0, index)
-      .flatMap(([gen]) => orderedGenerationIds.get(gen) || [])
-    const allPreviousIndex = new Map(allPreviousIds.map((idValue, position) => [idValue, position]))
-
-    const parentIdsByChild = new Map()
-    peopleIds.forEach((personId) => {
-      const parentIds = parentRelationships
-        .filter((relationship) => relationship.childId === personId)
-        .map((relationship) => relationship.parentId)
-      parentIdsByChild.set(personId, parentIds)
-    })
-
-    const sorted = [...peopleIds].sort((personA, personB) => {
-      const parentIdsA = parentIdsByChild.get(personA) || []
-      const parentIdsB = parentIdsByChild.get(personB) || []
-      const parentsA = parentIdsA
-        .filter((parentId) => previousIndex.has(parentId))
-        .map((parentId) => previousIndex.get(parentId))
-      const parentsB = parentIdsB
-        .filter((parentId) => previousIndex.has(parentId))
-        .map((parentId) => previousIndex.get(parentId))
-
-      const fallbackParentsA =
-        parentsA.length > 0
-          ? parentsA
-          : parentIdsA.filter((parentId) => allPreviousIndex.has(parentId)).map((parentId) => allPreviousIndex.get(parentId))
-      const fallbackParentsB =
-        parentsB.length > 0
-          ? parentsB
-          : parentIdsB.filter((parentId) => allPreviousIndex.has(parentId)).map((parentId) => allPreviousIndex.get(parentId))
-
-      const anchorA =
-        fallbackParentsA.length > 0
-          ? fallbackParentsA.reduce((sum, value) => sum + value, 0) / fallbackParentsA.length
-          : Number.MAX_SAFE_INTEGER
-      const anchorB =
-        fallbackParentsB.length > 0
-          ? fallbackParentsB.reduce((sum, value) => sum + value, 0) / fallbackParentsB.length
-          : Number.MAX_SAFE_INTEGER
-
-      const familyKeyA = [...parentIdsA].sort().join('|')
-      const familyKeyB = [...parentIdsB].sort().join('|')
-
-      if (anchorA !== anchorB) return anchorA - anchorB
-      if (familyKeyA !== familyKeyB) return familyKeyA.localeCompare(familyKeyB)
-
-      const orderA = peopleOrderIndex.get(personA) ?? Number.MAX_SAFE_INTEGER
-      const orderB = peopleOrderIndex.get(personB) ?? Number.MAX_SAFE_INTEGER
-      if (orderA !== orderB) return orderA - orderB
-
-      const birthA = birthOrderValue(personA)
-      const birthB = birthOrderValue(personB)
-      if (birthA !== birthB) return birthA - birthB
-
-      return personA.localeCompare(personB)
-    })
-
-    const spouseByPerson = new Map()
-    spouseRelationships.forEach((relationship) => {
-      if (!spouseByPerson.has(relationship.personAId)) spouseByPerson.set(relationship.personAId, [])
-      if (!spouseByPerson.has(relationship.personBId)) spouseByPerson.set(relationship.personBId, [])
-      spouseByPerson.get(relationship.personAId).push(relationship.personBId)
-      spouseByPerson.get(relationship.personBId).push(relationship.personAId)
-    })
-
-    const sortedSet = new Set(sorted)
-    const familyKeyByPerson = new Map(
-      sorted.map((personId) => [personId, [...(parentIdsByChild.get(personId) || [])].sort().join('|')]),
-    )
-    const membersByFamilyKey = new Map()
-    sorted.forEach((personId) => {
-      const familyKey = familyKeyByPerson.get(personId) || ''
-      if (!membersByFamilyKey.has(familyKey)) membersByFamilyKey.set(familyKey, [])
-      membersByFamilyKey.get(familyKey).push(personId)
-    })
-
-    const oriented = [...sorted]
-    membersByFamilyKey.forEach((members, familyKey) => {
-      if (!familyKey || members.length < 2) return
-
-      const pivot = members.find((memberId) => {
-        const spouseIds = spouseByPerson.get(memberId) || []
-        return spouseIds.some((spouseId) => sortedSet.has(spouseId) && !members.includes(spouseId))
-      })
-      if (!pivot) return
-
-      const spouseIds = (spouseByPerson.get(pivot) || []).filter(
-        (spouseId) => sortedSet.has(spouseId) && !members.includes(spouseId),
-      )
-      if (spouseIds.length === 0) return
-
-      const spouseId = spouseIds[0]
-      const pivotIndex = oriented.indexOf(pivot)
-      const spouseIndex = oriented.indexOf(spouseId)
-      if (pivotIndex === -1 || spouseIndex === -1) return
-
-      const reorderedMembers =
-        pivotIndex < spouseIndex
-          ? [...members.filter((memberId) => memberId !== pivot), pivot]
-          : [pivot, ...members.filter((memberId) => memberId !== pivot)]
-
-      const memberIndices = []
-      oriented.forEach((memberId, memberIndex) => {
-        if ((familyKeyByPerson.get(memberId) || '') === familyKey) {
-          memberIndices.push(memberIndex)
-        }
-      })
-
-      memberIndices.forEach((memberIndex, position) => {
-        oriented[memberIndex] = reorderedMembers[position]
-      })
-    })
-
-    orderedGenerationIds.set(generation, oriented)
-  })
-
-  return generationEntries.map(([generation]) => ({
-    generation,
-    peopleIds: orderedGenerationIds.get(generation) || [],
-  }))
-}
-
-function groupGenerationPeople(peopleIds, relationships) {
-  const spouseRelationships = relationships.filter((relationship) => relationship.type === 'spouse')
-  const spouseByPerson = new Map()
-
-  spouseRelationships.forEach((relationship) => {
-    if (!spouseByPerson.has(relationship.personAId)) spouseByPerson.set(relationship.personAId, [])
-    if (!spouseByPerson.has(relationship.personBId)) spouseByPerson.set(relationship.personBId, [])
-    spouseByPerson.get(relationship.personAId).push(relationship.personBId)
-    spouseByPerson.get(relationship.personBId).push(relationship.personAId)
-  })
-
-  const inLevel = new Set(peopleIds)
-  const consumed = new Set()
-  const grouped = []
-
-  peopleIds.forEach((personId) => {
-    if (consumed.has(personId)) return
-    const spouseInSameLevel = (spouseByPerson.get(personId) || []).find((spouseId) => inLevel.has(spouseId) && !consumed.has(spouseId))
-
-    if (spouseInSameLevel) {
-      grouped.push([personId, spouseInSameLevel])
-      consumed.add(personId)
-      consumed.add(spouseInSameLevel)
-      return
-    }
-
-    grouped.push([personId])
-    consumed.add(personId)
-  })
-
-  return grouped
-}
-
 function getRelatedPersonIds(personId, relationships) {
   const relatedIds = new Set()
   relationships.forEach((relationship) => {
@@ -568,6 +195,26 @@ function getRelatedPersonIds(personId, relationships) {
   return Array.from(relatedIds)
 }
 
+function HeritageMark({ className = '' }) {
+  return <svg className={className} width="40" height="40" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+    <circle cx="20" cy="20" r="18.5" stroke="currentColor" strokeWidth="1"/>
+    <path d="M20 32V10M20 24C13 24 9 20 9 14C15 14 20 18 20 24ZM20 19C27 19 31 15 31 9C25 9 20 13 20 19ZM20 29C27 29 30 26 31 22C25 22 22 25 20 29Z" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
+  </svg>
+}
+
+function NavGlyph({ name }) {
+  const paths = {
+    overview: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+    tree: 'M12 5v6M5 16v-4h14v4M12 11v5M9 2h6v4H9zM2 16h6v6H2zM9 16h6v6H9zM16 16h6v6h-6z',
+    members: 'M15 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM21 21v-2a4 4 0 0 0-3-3.9M16 3.2a4 4 0 0 1 0 7.6',
+    events: 'M3 6h18v15H3zM3 10h18M7 3v6M17 3v6M7 14h4M7 17h8',
+    clan: 'M12 21c-3-2-6-3-10-3V4c4 0 7 1 10 3 3-2 6-3 10-3v14c-4 0-7 1-10 3zM12 7v14',
+    invitations: 'M3 5h18v14H3zM3 6l9 7 9-7',
+    settings: 'M4 7h16M4 17h16M8 4v6M16 14v6',
+  }
+  return <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name] || paths.overview}/></svg>
+}
+
 function App() {
   const initialAppState = loadInitialAppState()
   const [currentUser, setCurrentUser] = useState(null)
@@ -575,7 +222,6 @@ function App() {
   const [authLoading, setAuthLoading] = useState(Boolean(initialAppState.authToken))
   const [authMode, setAuthMode] = useState('login')
   const [authForm, setAuthForm] = useState({ username: '', password: '', fullName: '' })
-  const googleButtonRef = useRef(null)
   const [showTreeChooser, setShowTreeChooser] = useState(false)
   const [familyTrees, setFamilyTrees] = useState([])
   const [activeTreeId, setActiveTreeId] = useState('')
@@ -608,6 +254,7 @@ function App() {
   const [notificationLog, setNotificationLog] = useState([])
 
   const [activeTab, setActiveTab] = useState('tree')
+  const [memberQuery, setMemberQuery] = useState('')
   const [selectedPersonId, setSelectedPersonId] = useState('')
   const [treeZoom, setTreeZoom] = useState(1)
   const [collapsed, setCollapsed] = useState({})
@@ -621,6 +268,11 @@ function App() {
   const [showQuickAddModal, setShowQuickAddModal] = useState(false)
   const [deleteCandidateId, setDeleteCandidateId] = useState('')
   const treeCanvasRef = useRef(null)
+  const treeScrollRef = useRef(null)
+  const panRef = useRef(null)
+  const [isPanning, setIsPanning] = useState(false)
+  const [focusRequest, setFocusRequest] = useState(null)
+  const [relationForm, setRelationForm] = useState({ otherId: '', kind: 'parent', mode: 'biological' })
   const [connectorLines, setConnectorLines] = useState([])
   const [connectorSize, setConnectorSize] = useState({ width: 0, height: 0 })
 
@@ -697,73 +349,19 @@ function App() {
   const [photoForm, setPhotoForm] = useState({ personId: '', sourceUrl: '' })
   const [treeLinkForm, setTreeLinkForm] = useState({ personId: '', linkedTreeName: '', requestType: 'marriage' })
 
+  const saveQueueRef = useRef(Promise.resolve())
+  const treeDataRef = useRef({})
+  const revisionRef = useRef(0)
+  const saveBlockedRef = useRef(false)
+  const saveResultRef = useRef('saved')
+  const saveSequenceRef = useRef(0)
+  const [saveState, setSaveState] = useState('saved')
+  const [retrySave, setRetrySave] = useState(0)
+  const [migrationNotice, setMigrationNotice] = useState(false)
   const activeUser = currentUser || CURRENT_USER
 
-  const handleGoogleCredentialResponse = useCallback(
-    async (response) => {
-      const credential = response?.credential
-      if (!credential) {
-        setFeedback('Google authentication failed.')
-        return
-      }
-      const result = await googleSignIn(credential)
-      if (result.error) {
-        setFeedback(result.error)
-        return
-      }
-      apiSetAuthToken(result.token)
-      setAuthToken(result.token)
-      setCurrentUser(result.user)
-      setShowTreeChooser(true)
-      restoreUserState(result.data || {})
-      setFeedback(`Signed in with Google as ${result.user.fullName}.`)
-    },
-    [],
-  )
-
   useEffect(() => {
-    if (!GOOGLE_CLIENT_ID || typeof window === 'undefined') return
-    if (currentUser || authLoading) return
-
-    let cancelled = false
-    const renderGoogleButton = () => {
-      if (cancelled) return false
-      if (!window.google?.accounts?.id || !googleButtonRef.current) return false
-
-      googleButtonRef.current.innerHTML = ''
-      window.google.accounts.id.initialize({
-        client_id: GOOGLE_CLIENT_ID,
-        callback: handleGoogleCredentialResponse,
-        ux_mode: 'popup',
-      })
-      window.google.accounts.id.renderButton(googleButtonRef.current, {
-        theme: 'outline',
-        size: 'large',
-        width: '100%',
-      })
-      return true
-    }
-
-    if (renderGoogleButton()) {
-      return () => {
-        cancelled = true
-      }
-    }
-
-    const check = setInterval(() => {
-      if (renderGoogleButton()) {
-        clearInterval(check)
-      }
-    }, 200)
-
-    return () => {
-      cancelled = true
-      clearInterval(check)
-    }
-  }, [handleGoogleCredentialResponse, currentUser, authLoading])
-
-  useEffect(() => {
-    if (!authToken) {
+    if (!authToken || currentUser) {
       setAuthLoading(false)
       return
     }
@@ -782,7 +380,7 @@ function App() {
       }
       setCurrentUser(result.user)
       setShowTreeChooser(true)
-      restoreUserState(result.data || {})
+      restoreUserState(result.data || {}, result.revision)
       setAuthLoading(false)
     }
 
@@ -792,51 +390,103 @@ function App() {
     }
   }, [authToken])
 
-  useEffect(() => {
-    if (!currentUser) return
-    apiSaveUserData({
-      familyTrees,
-      activeTreeId,
-      people,
-      relationships,
-      invitations,
-      photos,
-      clanNames,
-      lifeEvents,
-      treeLinkRequests,
-      auditLog,
-      notificationPreferences,
-      notificationLog,
-      hiddenCards,
-      selectedPersonId,
-    })
-  }, [currentUser, familyTrees, activeTreeId, people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId])
+  function currentTreeRecords() {
+    return { people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId }
+  }
 
-  function restoreUserState(data) {
-    setFamilyTrees(data.familyTrees || [])
-    setActiveTreeId(data.activeTreeId || '')
-    setPeople(data.people || seedPeople)
-    setRelationships(data.relationships || seedRelationships)
-    setInvitations(data.invitations || seedInvitations)
-    setPhotos(data.photos || seedPhotos)
-    setClanNames(data.clanNames || seedClanNames)
-    setLifeEvents(data.lifeEvents || seedLifeEvents)
-    setTreeLinkRequests(data.treeLinkRequests || [])
-    setAuditLog(data.auditLog || [])
-    setNotificationPreferences(
-      data.notificationPreferences || {
-        remindersWindowDays: 7,
-        sendTime: '08:00',
-        showAgeOnBirthday: true,
-        channels: ['email', 'in_app'],
-      },
-    )
-    setNotificationLog(data.notificationLog || [])
-    setHiddenCards(data.hiddenCards || {})
-    setSelectedPersonId(data.selectedPersonId || '')
-    if (data.activeTreeId) {
-      setShowCreateTreeForm(false)
-    }
+  useEffect(() => {
+    if (!currentUser || !authToken || saveBlockedRef.current) return
+    treeDataRef.current = withActiveTree(treeDataRef.current, activeTreeId, currentTreeRecords())
+    const payload = { schemaVersion: 2, familyTrees, activeTreeId, treeData: treeDataRef.current }
+    const token = authToken
+    const sequence = ++saveSequenceRef.current
+    saveResultRef.current = 'saving'
+    setSaveState('saving')
+    saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(async () => {
+      if (saveBlockedRef.current) return
+      if (window.localStorage.getItem(authStorageKey) !== token) {
+        saveResultRef.current = 'conflict'
+        setSaveState('conflict')
+        return
+      }
+      const result = await apiSaveUserData(payload, revisionRef.current, token)
+      if (window.localStorage.getItem(authStorageKey) !== token) return
+      if (result?.success) {
+        revisionRef.current = result.revision
+        if (sequence === saveSequenceRef.current) { saveResultRef.current = 'saved'; setSaveState('saved') }
+      } else if (result?.status === 409 || result?.status === 401) {
+        saveBlockedRef.current = true
+        saveResultRef.current = 'conflict'
+        setSaveState('conflict')
+        setFeedback('Another session saved newer data. Your changes have not been saved. Keep this tab open to copy any unsaved details before reloading.')
+      } else {
+        if (sequence === saveSequenceRef.current) { saveResultRef.current = 'error'; setSaveState('error') }
+        setFeedback(result?.error ? 'Changes could not be saved: ' + result.error : 'Changes could not be saved. Retry before leaving this page.')
+      }
+    })
+  }, [currentUser, authToken, familyTrees, activeTreeId, people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId, retrySave])
+
+  function loadTreeRecords(records = emptyTreeData()) {
+    setPeople(records.people)
+    setRelationships(records.relationships)
+    setInvitations(records.invitations)
+    setPhotos(records.photos)
+    setClanNames(records.clanNames)
+    setLifeEvents(records.lifeEvents)
+    setTreeLinkRequests(records.treeLinkRequests)
+    setAuditLog(records.auditLog)
+    setNotificationPreferences(records.notificationPreferences)
+    setNotificationLog(records.notificationLog)
+    setHiddenCards(records.hiddenCards)
+    setSelectedPersonId(records.selectedPersonId)
+  }
+
+  function clearTreeWorkspace(surname = '') {
+    setHistoryStack([])
+    setCollapsed({})
+    setSearch('')
+    setMemberQuery('')
+    setTreeZoom(1)
+    setFocusRequest(null)
+    setRelationForm({ otherId: '', kind: 'parent', mode: 'biological' })
+    setActiveTab('tree')
+    setShowAddPersonModal(false)
+    setShowQuickAddModal(false)
+    setShowEditPersonModal(false)
+    setShowPartnerModal(false)
+    setEditPersonForm(null)
+    setDeleteCandidateId('')
+    resetPersonForm()
+    setPartnerForm({ partnerOneId: '', partnerTwoId: '', relationshipMode: 'married' })
+    setInviteForm({ personId: '', email: '' })
+    setEventForm({ personId: '', eventType: 'new_business', title: '', description: '', eventDate: '', visibilityLevel: 'whole_tree', attachmentUrl: '' })
+    setClanForm({ surname, clanName: '', language: 'isiXhosa', description: '', originStory: '', notes: '' })
+    setPhotoForm({ personId: '', sourceUrl: '' })
+    setTreeLinkForm({ personId: '', linkedTreeName: '', requestType: 'marriage' })
+  }
+
+  function restoreUserState(data, revision = 0) {
+    const restored = migrateAccountData(data)
+    revisionRef.current = revision
+    saveBlockedRef.current = false
+    saveResultRef.current = 'saved'
+    setSaveState('saved')
+    treeDataRef.current = restored.treeData
+    setFamilyTrees(restored.familyTrees)
+    setActiveTreeId(restored.activeTreeId)
+    loadTreeRecords(restored.treeData[restored.activeTreeId] || emptyTreeData())
+    clearTreeWorkspace(restored.familyTrees.find(tree => tree.id === restored.activeTreeId)?.surnameRoot || '')
+    setMigrationNotice(restored.migrated)
+    setShowCreateTreeForm(false)
+  }
+
+  function switchTree(tree) {
+    treeDataRef.current = withActiveTree(treeDataRef.current, activeTreeId, currentTreeRecords())
+    if (!Object.hasOwn(treeDataRef.current, tree.id)) treeDataRef.current = { ...treeDataRef.current, [tree.id]: emptyTreeData() }
+    loadTreeRecords(treeDataRef.current[tree.id])
+    clearTreeWorkspace(tree.surnameRoot)
+    setActiveTreeId(tree.id)
+    setShowTreeChooser(false)
   }
 
   async function signIn(username, password) {
@@ -849,7 +499,7 @@ function App() {
     setAuthToken(result.token)
     setCurrentUser(result.user)
     setShowTreeChooser(true)
-    restoreUserState(result.data || {})
+    restoreUserState(result.data || {}, result.revision)
     setFeedback(`Welcome back, ${result.user.fullName}.`)
     return true
   }
@@ -864,15 +514,30 @@ function App() {
     setAuthToken(result.token)
     setCurrentUser(result.user)
     setShowTreeChooser(true)
-    restoreUserState(result.data || {})
+    restoreUserState(result.data || {}, result.revision)
     setFeedback(`Account created. Logged in as ${result.user.fullName}.`)
     return true
   }
 
-  function signOut() {
+  async function signOut() {
+    await saveQueueRef.current.catch(() => {})
+    if (saveBlockedRef.current || saveResultRef.current !== 'saved') {
+      if (!window.confirm('Some changes may be unsaved. Sign out anyway?')) return
+    }
+    const result = await apiLogout(authToken)
+    if (!result?.success && result?.status !== 401) {
+      setFeedback('Could not revoke your session on the server. Check your connection and retry logout.')
+      return
+    }
     setCurrentUser(null)
     setShowTreeChooser(false)
-    apiClearAuthToken()
+    treeDataRef.current = {}
+    revisionRef.current = 0
+    saveBlockedRef.current = false
+    saveResultRef.current = 'saved'
+    setSaveState('saved')
+    setMigrationNotice(false)
+    if (window.localStorage.getItem(authStorageKey) === authToken) apiClearAuthToken()
     setAuthToken('')
     setAuthForm({ username: '', password: '', fullName: '' })
     const cleared = resetAppState()
@@ -891,6 +556,16 @@ function App() {
     setHiddenCards(cleared.hiddenCards)
     setSelectedPersonId(cleared.selectedPersonId)
     setShowCreateTreeForm(false)
+    setHistoryStack([])
+    setCollapsed({})
+    setSearch('')
+    setActiveTab('tree')
+    setShowAddPersonModal(false)
+    setShowQuickAddModal(false)
+    setShowEditPersonModal(false)
+    setShowPartnerModal(false)
+    setEditPersonForm(null)
+    setDeleteCandidateId('')
     setFeedback('Logged out successfully.')
   }
 
@@ -908,8 +583,7 @@ function App() {
       timezone: treeForm.timezone || DEFAULT_TIMEZONE,
     }
     setFamilyTrees((current) => [...current, newTree])
-    setActiveTreeId(newTree.id)
-    setShowTreeChooser(false)
+    switchTree(newTree)
     setShowCreateTreeForm(false)
     setTreeForm({ name: 'My Family Tree', surnameRoot: '', timezone: DEFAULT_TIMEZONE })
     setFeedback(`Created family tree "${newTree.name}".`)
@@ -918,8 +592,7 @@ function App() {
   function selectFamilyTree(treeId) {
     const selected = familyTrees.find((tree) => tree.id === treeId)
     if (!selected) return
-    setActiveTreeId(treeId)
-    setShowTreeChooser(false)
+    switchTree(selected)
     setFeedback(`Selected family tree "${selected.name}".`)
   }
 
@@ -939,8 +612,14 @@ function App() {
     })
   }, [search, people, clanNames])
 
-  const visibleSet = useMemo(() => new Set(filteredPeople.map((p) => p.id)), [filteredPeople])
+  const searchMatches = useMemo(() => new Set(search.trim() ? filteredPeople.map(p => p.id) : []), [search, filteredPeople])
+  const searchActive = Boolean(search.trim())
 
+  const allGenerations = useMemo(() => buildGenerations(people, relationships), [people, relationships])
+  const layoutIssues = useMemo(() => {
+    const ranks = new Map(allGenerations.flatMap(row => row.peopleIds.map(personId => [personId, row.generation])))
+    return relationships.filter(r => r.type === 'parent' ? !ranks.has(r.parentId) || !ranks.has(r.childId) || ranks.get(r.parentId) >= ranks.get(r.childId) : r.type === 'spouse' && (!ranks.has(r.personAId) || !ranks.has(r.personBId) || ranks.get(r.personAId) !== ranks.get(r.personBId)))
+  }, [allGenerations, relationships])
   const lineageLevels = useMemo(
     () => {
       const childrenByParent = new Map()
@@ -966,19 +645,17 @@ function App() {
         })
       }
 
-      return buildGenerations(people, relationships, collapsed)
+      return allGenerations
         .map((level) => ({
           ...level,
           peopleIds: level.peopleIds.filter(
             (idValue) =>
-              visibleSet.has(idValue) &&
-              !hiddenCards[idValue] &&
-              !collapsedDescendants.has(idValue),
+              !hiddenCards[idValue] && !collapsedDescendants.has(idValue),
           ),
         }))
         .filter((level) => level.peopleIds.length > 0)
     },
-    [people, relationships, collapsed, visibleSet, hiddenCards],
+    [allGenerations, relationships, collapsed, hiddenCards],
   )
 
   const selectedPerson = peopleById[selectedPersonId]
@@ -1083,15 +760,10 @@ function App() {
 
   useEffect(() => {
     function getRelativeRect(element, ancestor) {
-      let left = 0
-      let top = 0
-      let current = element
-      while (current && current !== ancestor) {
-        left += current.offsetLeft
-        top += current.offsetTop
-        current = current.offsetParent
-      }
-      return { left, top, width: element.offsetWidth, height: element.offsetHeight }
+      const rect = element.getBoundingClientRect()
+      const origin = ancestor.getBoundingClientRect()
+      const scale = treeZoom || 1
+      return { left: (rect.left - origin.left) / scale, top: (rect.top - origin.top) / scale, width: rect.width / scale, height: rect.height / scale }
     }
 
     function updateConnectorLines() {
@@ -1116,6 +788,8 @@ function App() {
 
           const parentRect = getRelativeRect(parentNode, canvas)
           const childRect = getRelativeRect(childNode, canvas)
+          // Legacy contradictory edges stay editable but must not draw through upstream cards.
+          if (childRect.top <= parentRect.top) return null
           return {
             relationship,
             parentCenterX: parentRect.left + parentRect.width / 2,
@@ -1139,6 +813,7 @@ function App() {
           const personBCenterX = personBRect.left + personBRect.width / 2
           const personABottomY = personARect.top + personARect.height
           const personBBottomY = personBRect.top + personBRect.height
+          if (Math.abs(personARect.top - personBRect.top) > 25) return null
           const coupleLineY = Math.max(personABottomY, personBBottomY) + 10
 
           return {
@@ -1179,7 +854,7 @@ function App() {
           for (let j = i + 1; j < entries.length; j += 1) {
             const first = entries[i]
             const second = entries[j]
-            if (spousePairs.has(spouseKey(first.relationship.parentId, second.relationship.parentId))) {
+            if (first.relationship.mode === second.relationship.mode && (first.relationship.mode || 'biological') === 'biological' && spousePairs.has(spouseKey(first.relationship.parentId, second.relationship.parentId))) {
               couplePair = [first, second]
               break
             }
@@ -1239,7 +914,7 @@ function App() {
 
         const minChildY = Math.min(...uniqueChildren.map((child) => child.childY))
         const laneOffset = coupleLaneOffset.get(group) || 0
-        const siblingBarY = Math.max(group.spouseEntry.lineY + 16, minChildY - 18) + laneOffset
+        const siblingBarY = Math.max(group.spouseEntry.lineY + 6, Math.min(minChildY - 8, (group.spouseEntry.lineY + minChildY) / 2 + laneOffset))
         const firstChildX = uniqueChildren[0].childX
         const lastChildX = uniqueChildren[uniqueChildren.length - 1].childX
         const barStartX = Math.min(firstChildX, group.spouseEntry.midX)
@@ -1284,10 +959,10 @@ function App() {
       const singleParentLines = renderedParentRelationships
         .filter((entry) => !consumedParentRelationshipIds.has(entry.relationship.id))
         .map((entry) => {
-          const midY = entry.parentBottomY + Math.max(18, (entry.childY - entry.parentBottomY) * 0.35)
+          const midY = entry.parentBottomY + (entry.childY - entry.parentBottomY) * 0.5
           return {
             id: entry.relationship.id,
-            kind: 'parent',
+            kind: entry.relationship.mode === 'adoptive' || entry.relationship.mode === 'step' ? 'non-biological' : 'parent',
             d: `M ${entry.parentCenterX} ${entry.parentBottomY} L ${entry.parentCenterX} ${midY} L ${entry.childX} ${midY} L ${entry.childX} ${entry.childY}`,
           }
         })
@@ -1322,27 +997,26 @@ function App() {
       })
     }
 
-    const animationFrameIds = []
+    let animationFrameId = 0
     const scheduleConnectorUpdate = () => {
-      const primaryFrameId = requestAnimationFrame(() => {
-        updateConnectorLines()
-        const secondaryFrameId = requestAnimationFrame(updateConnectorLines)
-        animationFrameIds.push(secondaryFrameId)
-      })
-      animationFrameIds.push(primaryFrameId)
+      if (animationFrameId) cancelAnimationFrame(animationFrameId)
+      animationFrameId = requestAnimationFrame(() => { animationFrameId = 0; updateConnectorLines() })
     }
 
     scheduleConnectorUpdate()
     const canvas = treeCanvasRef.current
     const resizeObserver = canvas && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleConnectorUpdate) : null
-    resizeObserver?.observe(canvas)
+    if (canvas) {
+      resizeObserver?.observe(canvas)
+      canvas.querySelectorAll('[data-person-id]').forEach(node => resizeObserver?.observe(node))
+    }
     window.addEventListener('resize', scheduleConnectorUpdate)
     return () => {
-      animationFrameIds.forEach((frameId) => cancelAnimationFrame(frameId))
+      if (animationFrameId) cancelAnimationFrame(animationFrameId)
       resizeObserver?.disconnect()
       window.removeEventListener('resize', scheduleConnectorUpdate)
     }
-  }, [lineageLevels, relationships, treeZoom])
+  }, [lineageLevels, relationships, treeZoom, activeTab, showTreeChooser, selectedPersonId])
 
   function logAction(action, details) {
     setAuditLog((current) => [
@@ -1360,6 +1034,7 @@ function App() {
 
   function selectPerson(personId) {
     setSelectedPersonId(personId)
+    setRelationForm({ otherId: '', kind: 'parent', mode: 'biological' })
     const relatedIds = getRelatedPersonIds(personId, relationships)
     setHiddenCards((current) => {
       const next = { ...current }
@@ -1372,6 +1047,87 @@ function App() {
       })
       return changed ? next : current
     })
+  }
+
+  function focusPerson(personId) {
+    if (!peopleById[personId]) return
+    setHiddenCards(current => ({ ...current, [personId]: false }))
+    setCollapsed({})
+    selectPerson(personId)
+    setFocusRequest({ personId })
+  }
+
+  useEffect(() => {
+    if (!focusRequest) return
+    const frame = requestAnimationFrame(() => {
+      const node = Array.from(treeCanvasRef.current?.querySelectorAll('[data-person-id]') || []).find(el => el.dataset.personId === focusRequest.personId)
+      const viewport = treeScrollRef.current
+      if (!node || !viewport) return
+      const n = node.getBoundingClientRect(), v = viewport.getBoundingClientRect()
+      viewport.scrollTo({ left: viewport.scrollLeft + n.left - v.left - (v.width - n.width) / 2, top: viewport.scrollTop + n.top - v.top - (v.height - n.height) / 2, behavior: 'smooth' })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [focusRequest])
+
+  function adjustZoom(value) {
+    setTreeZoom(Math.max(0.25, Math.min(2, Math.round(value * 100) / 100)))
+  }
+
+  function fitTree() {
+    const viewport = treeScrollRef.current, canvas = treeCanvasRef.current
+    if (!viewport || !canvas) return
+    adjustZoom(Math.min((viewport.clientWidth - 24) / Math.max(canvas.offsetWidth, 1), (viewport.clientHeight - 24) / Math.max(canvas.offsetHeight, 1), 1))
+    viewport.scrollTo({ left: 0, top: 0 })
+  }
+
+  function beginPan(event) {
+    if (event.pointerType !== 'mouse' || event.button !== 0 || event.target.closest('[data-person-id], button, input, select, a')) return
+    const el = event.currentTarget
+    panRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, left: el.scrollLeft, top: el.scrollTop }
+    el.setPointerCapture(event.pointerId)
+    setIsPanning(true)
+  }
+
+  function movePan(event) {
+    const p = panRef.current
+    if (!p || p.id !== event.pointerId) return
+    event.currentTarget.scrollLeft = p.left - (event.clientX - p.x)
+    event.currentTarget.scrollTop = p.top - (event.clientY - p.y)
+  }
+
+  function endPan() {
+    panRef.current = null
+    setIsPanning(false)
+  }
+
+  function addExistingRelationship(event) {
+    event.preventDefault()
+    if (!selectedPersonId || !relationForm.otherId) return
+    const r = relationForm.kind === 'spouse'
+      ? { id: id('rel-spouse'), type: 'spouse', personAId: selectedPersonId, personBId: relationForm.otherId, mode: relationForm.mode }
+      : { id: id('rel-parent'), type: 'parent', parentId: relationForm.kind === 'parent' ? relationForm.otherId : selectedPersonId, childId: relationForm.kind === 'parent' ? selectedPersonId : relationForm.otherId, mode: relationForm.mode }
+    const error = validateRelationshipChanges(people, relationships, [r])
+    if (error) { setFeedback(error); return }
+    captureSnapshot()
+    setRelationships(current => [...current, r])
+    logAction('relationship_added', r.id)
+    setRelationForm({ otherId: '', kind: 'parent', mode: 'biological' })
+    setFeedback('Relationship added.')
+  }
+
+  function removeRelationship(relationshipId) {
+    if (!window.confirm('Remove this connection? Both family members will remain in the tree.')) return
+    captureSnapshot()
+    setRelationships(current => current.filter(r => r.id !== relationshipId))
+    logAction('relationship_removed', relationshipId)
+    setFeedback('Relationship removed.')
+  }
+
+  function updateRelationshipMode(relationshipId, mode) {
+    captureSnapshot()
+    setRelationships(current => current.map(r => r.id === relationshipId ? { ...r, mode } : r))
+    logAction('relationship_updated', relationshipId)
+    setFeedback('Relationship updated.')
   }
 
   function hideCard(personId) {
@@ -1406,9 +1162,14 @@ function App() {
           relationship.parentId !== personId &&
           relationship.childId !== personId &&
           relationship.personAId !== personId &&
-          relationship.personBId !== personId,
+          relationship.personBId !== personId && relationship.personId !== personId,
       ),
     )
+    setPhotos((current) => current.filter((item) => item.personId !== personId))
+    setInvitations((current) => current.filter((item) => item.personId !== personId))
+    setLifeEvents((current) => current.filter((item) => item.personId !== personId))
+    setTreeLinkRequests((current) => current.filter((item) => item.personId !== personId))
+    setNotificationLog((current) => current.filter((item) => !lifeEvents.some((event) => event.personId === personId && event.id === item.eventId)))
     setHiddenCards((current) => {
       if (!current[personId]) return current
       const next = { ...current }
@@ -1424,8 +1185,7 @@ function App() {
   }
 
   function revealPerson(personId) {
-    setHiddenCards((current) => ({ ...current, [personId]: false }))
-    selectPerson(personId)
+    focusPerson(personId)
   }
 
   function showAllHiddenCards() {
@@ -1637,6 +1397,7 @@ function App() {
       }
     }
 
+    if (!approveNewPerson(newPerson, relationshipsToAdd)) return
     applyAction({
       type: 'new_person',
       title: `Quick add: ${fullName(newPerson)}`,
@@ -1646,6 +1407,17 @@ function App() {
 
     setFeedback(`Added ${fullName(newPerson)} as ${quickAddForm.relationType} of ${fullName(peopleById[quickAddForm.targetPersonId])}.`)
     setShowQuickAddModal(false)
+  }
+
+  function approveNewPerson(person, additions) {
+    const error = validateRelationshipChanges([...people, person], relationships, additions)
+    if (error) { setFeedback(error); return false }
+    const matches = possibleDuplicates(person, people)
+    if (matches.length && !window.confirm('Possible duplicate: ' + matches.map(fullName).join(', ') + '. Add this person anyway?')) {
+      setFeedback('Person not added. Review the existing member first.')
+      return false
+    }
+    return true
   }
 
   function applyAction(item) {
@@ -1800,6 +1572,7 @@ function App() {
       })
     }
 
+    if (!approveNewPerson(newPerson, relationshipsToAdd)) return
     applyAction({
       type: 'new_person',
       title: `New person: ${fullName(newPerson)}`,
@@ -1837,6 +1610,11 @@ function App() {
     if (!editPersonForm.firstName.trim() || !editPersonForm.surname.trim()) {
       setFeedback('First name and surname are required.')
       return
+    }
+    const old = peopleById[editPersonForm.id]
+    if (old && (old.firstName !== editPersonForm.firstName || old.surname !== editPersonForm.surname || old.email !== editPersonForm.email)) {
+      const matches = possibleDuplicates(editPersonForm, people)
+      if (matches.length && !window.confirm('Possible duplicate: ' + matches.map(fullName).join(', ') + '. Save these details anyway?')) return
     }
 
     captureSnapshot()
@@ -1892,8 +1670,6 @@ function App() {
       return
     }
 
-    captureSnapshot()
-
     const relationship = {
       id: id('rel-spouse'),
       type: 'spouse',
@@ -1902,6 +1678,9 @@ function App() {
       mode: partnerForm.relationshipMode,
     }
 
+    const error = validateRelationshipChanges(people, relationships, [relationship])
+    if (error) { setFeedback(error); return }
+    captureSnapshot()
     setRelationships((current) => [...current, relationship])
     logAction(
       'partner_connected',
@@ -2092,9 +1871,11 @@ function App() {
   }
 
   const tabs = [
+    { id: 'overview', label: 'Overview' },
     { id: 'tree', label: 'Family Tree' },
-    { id: 'events', label: 'Life Events' },
-    { id: 'clan', label: 'Clan Names' },
+    { id: 'members', label: 'Family Members' },
+    { id: 'events', label: 'Life & Memories' },
+    { id: 'clan', label: 'Heritage & Clans' },
     { id: 'invitations', label: 'Invitations' },
     { id: 'settings', label: 'Settings' },
   ]
@@ -2102,14 +1883,14 @@ function App() {
   const authHighlights =
     authMode === 'login'
       ? [
-          'Private, local-first family data',
-          'Fast access to your saved trees',
-          'Optional Google sign-in support',
+          'Preserve the stories that make you who you are',
+          'Trace your roots across generations',
+          'Keep your family history in one place',
         ]
       : [
           'Create a secure family archive',
           'Add relatives, events, and photos later',
-          'Switch to Google sign-in anytime',
+          'Keep your family history in one place',
         ]
 
   if (authLoading) {
@@ -2131,8 +1912,9 @@ function App() {
         <section className="auth-shell auth-shell--login">
           <div className="auth-card auth-card--login">
             <aside className="auth-hero">
-              <p className="eyebrow">Family Tree Access</p>
-              <h2>{authMode === 'login' ? 'Welcome back to your family story' : 'Create a home for your family history'}</h2>
+              <div className="auth-brand"><HeritageMark /><span>Ubani Ka Bani</span></div>
+              <p className="eyebrow">ROOTED IN HERITAGE</p>
+              <h2>Every family has <em>a story.</em></h2>
               <p className="auth-note">
                 {authMode === 'login'
                   ? 'Sign in to continue where you left off and keep your tree moving forward.'
@@ -2148,11 +1930,12 @@ function App() {
               </div>
               <div className="auth-hero-card">
                 <span className="auth-hero-label">Private workspace</span>
-                <strong>Keep relatives, photos, and events in one place.</strong>
-                <p>Designed to feel calm, personal, and quick to use on any screen.</p>
+                <strong>Remember where you come from.</strong>
+                <p>Preserve the people, places and stories that connect generations.</p>
               </div>
             </aside>
             <div className="auth-panel">
+              <div className="auth-panel-kicker">Your family. Your legacy.</div>
               <div className="auth-head">
                 <div>
                   <p className="eyebrow">{authMode === 'login' ? 'Sign in' : 'Register'}</p>
@@ -2160,7 +1943,7 @@ function App() {
                   <p className="auth-note">
                     {authMode === 'login'
                       ? 'Enter your account details to continue managing your tree.'
-                      : 'Create a secure account to save your family tree data locally.'}
+                      : 'Create a secure account to save your family tree data.'}
                   </p>
                 </div>
                 <div className="auth-toggle">
@@ -2224,12 +2007,6 @@ function App() {
                   </button>
                 </div>
               </form>
-              <div className="google-signin-block">
-                <div className="google-button-box" ref={googleButtonRef} />
-                {!GOOGLE_CLIENT_ID && (
-                  <p className="muted">Set VITE_GOOGLE_CLIENT_ID in your .env file to enable real Google sign-in.</p>
-                )}
-              </div>
               {feedback && <p className="feedback auth-feedback">{feedback}</p>}
             </div>
           </div>
@@ -2245,7 +2022,8 @@ function App() {
           <div className="auth-card">
             <div className="auth-head">
               <div>
-                <p className="eyebrow">Family Tree Selection</p>
+                <div className="chooser-brand"><HeritageMark /><span>Ubani Ka Bani</span></div>
+                <p className="eyebrow">YOUR FAMILY ARCHIVE</p>
                 <h2>Choose or create a family tree</h2>
                 <p className="auth-note">
                   Select an existing family tree or create a new one before you manage your tree.
@@ -2253,6 +2031,7 @@ function App() {
               </div>
             </div>
 
+            {migrationNotice && <p className="feedback">Your previous records have been preserved in the last active tree. Older versions did not distinguish trees, so please review the records before reorganising them.</p>}
             {familyTrees.length > 0 ? (
               <div className="tree-selection-list">
                 {familyTrees.map((tree) => (
@@ -2321,71 +2100,75 @@ function App() {
             )}
 
             {feedback && <p className="feedback auth-feedback">{feedback}</p>}
+            <p role="status" className="muted">{saveState === 'saved' ? 'All changes saved' : saveState === 'saving' ? 'Saving…' : 'Unsaved changes'}</p>
+            {saveState === 'error' && <button type="button" className="btn-ghost" onClick={() => setRetrySave(n => n + 1)}>Retry save</button>}
+            <button type="button" className="btn-ghost" onClick={signOut}>Logout</button>
           </div>
         </section>
       </main>
     )
   }
 
+  const pageInfo = {
+    overview: ['Your family legacy', 'A living record of the people and stories that connect you.'],
+    tree: ['Family tree', 'Explore your roots, trace relationships and connect generations.'],
+    members: ['Family members', 'Find the people who make up your family story.'],
+    events: ['Life & memories', 'Preserve the milestones and memories that matter.'],
+    clan: ['Heritage & clans', 'Honour your origins, clan names and ancestral stories.'],
+    invitations: ['Family access', 'Manage invitation records, linked trees and profile photographs.'],
+    settings: ['Settings', 'Manage reminders, preferences and activity history.'],
+  }[activeTab] || ['Family tree', 'Explore your family history.']
+  const directoryPeople = people.filter(p => [fullName(p), p.maidenSurname, p.email].some(value => String(value || '').toLowerCase().includes(memberQuery.trim().toLowerCase())))
+  const statusText = ({ saved: 'All changes saved', saving: 'Saving…', error: 'Unsaved changes', conflict: 'Save conflict — preserve edits before reload' })[saveState]
+
   return (
-    <main className="app-shell">
-      <header className="hero">
-        <div>
-          <p className="eyebrow">Single-User Focus Mode</p>
-          <h1>{APP_NAME}</h1>
-          <p className="subcopy">
-            {familyTree.name}: unlimited generations, culturally aware lineage records, and direct publishing for one owner.
-          </p>
+    <div className="workspace-shell">
+      <aside className="workspace-sidebar">
+        <div className="workspace-brand"><HeritageMark /><div><span>Ubani Ka Bani</span><small>THE FAMILY ARCHIVE</small></div></div>
+        <div className="workspace-tree"><span className="eyebrow">CURRENT FAMILY</span><strong>{familyTree.name}</strong><button type="button" onClick={() => setShowTreeChooser(true)}>Switch family tree <span aria-hidden="true">⌄</span></button></div>
+        <nav className="tabs" aria-label="Main sections">
+          {tabs.map(tab => <button key={tab.id} type="button" aria-current={activeTab === tab.id ? 'page' : undefined} className={activeTab === tab.id ? 'tab is-active' : 'tab'} onClick={() => { setActiveTab(tab.id); setFeedback('') }}><NavGlyph name={tab.id}/><span>{tab.label}</span></button>)}
+        </nav>
+        <div className="sidebar-footer">
+          <div className="sidebar-account"><span className="account-avatar">{(currentUser?.fullName || 'U').split(/\s+/).slice(0,2).map(word => word[0]).join('')}</span><div><strong>{currentUser?.fullName || activeUser.fullName}</strong><small>Tree owner</small></div></div>
+          <button type="button" className="sidebar-logout" onClick={signOut}>Sign out <span aria-hidden="true">↗</span></button>
         </div>
-        <div className="hero-meta">
-          <div className="timezone">Owner: {currentUser?.fullName || activeUser.fullName}</div>
-          <div className="timezone">Timezone: {familyTree.timezone}</div>
-          <button type="button" className="btn-ghost" onClick={signOut}>
-            Logout
-          </button>
-        </div>
-      </header>
+      </aside>
+      <main className="app-shell workspace-main">
+        <header className="workspace-topbar"><span className="workspace-breadcrumb">{familyTree.name} <span aria-hidden="true">/</span> {tabs.find(t => t.id === activeTab)?.label}</span><div className="workspace-save"><span role="status" className={'save-pill save-' + saveState}><i/>{statusText}</span>{saveState === 'error' && <button type="button" className="btn-ghost" onClick={() => setRetrySave(n => n + 1)}>Retry save</button>}</div></header>
+        <section className="hero">
+          <div><p className="eyebrow">YOUR FAMILY · YOUR LEGACY</p><h1>{pageInfo[0]}</h1><p className="subcopy">{pageInfo[1]}</p></div>
+          {(activeTab === 'tree' || activeTab === 'members' || activeTab === 'overview') && <button className="btn-primary" type="button" onClick={() => setShowAddPersonModal(true)}>+ Add family member</button>}
+        </section>
 
-      <section className="stats-row">
-        <article className="stat-card">
-          <h3>{dashboardStats.totalPeople}</h3>
-          <p>People on tree</p>
-        </article>
-        <article className="stat-card">
-          <h3>{dashboardStats.invites}</h3>
-          <p>Open invitations</p>
-        </article>
-        <article className="stat-card">
-          <h3>
-            {dashboardStats.living}/{dashboardStats.deceased}
-          </h3>
-          <p>Living / Deceased</p>
-        </article>
-        <article className="stat-card">
-          <h3>{lifeEvents.length}</h3>
-          <p>Published events</p>
-        </article>
-      </section>
+        {feedback && <p className="feedback" role="status">{feedback}</p>}
 
-      <nav className="tabs" aria-label="Main sections">
-        {tabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            className={activeTab === tab.id ? 'tab is-active' : 'tab'}
-            onClick={() => setActiveTab(tab.id)}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </nav>
+        {activeTab === 'overview' && <>
+          <section className="overview-feature"><div><p className="eyebrow">CONNECTED THROUGH GENERATIONS</p><h2>Where our roots<br/>become our story.</h2><p>Explore the family tree, discover the connections between relatives and preserve your family history for the generations to come.</p><button className="btn-primary" type="button" onClick={() => setActiveTab('tree')}>Explore the family tree ↗</button></div><div className="overview-emblem"><HeritageMark/></div></section>
+          <section className="stats-row" aria-label="Family statistics">
+            <article className="stat-card"><span className="eyebrow">FAMILY MEMBERS</span><h3>{dashboardStats.totalPeople}</h3><p>Recorded relatives</p></article>
+            <article className="stat-card"><span className="eyebrow">GENERATIONS</span><h3>{allGenerations.length}</h3><p>Recorded lineage</p></article>
+            <article className="stat-card"><span className="eyebrow">LIFE EVENTS</span><h3>{lifeEvents.length}</h3><p>Preserved milestones</p></article>
+            <article className="stat-card"><span className="eyebrow">INVITATIONS</span><h3>{dashboardStats.invites}</h3><p>Pending records</p></article>
+          </section>
+          <section className="overview-shortcuts">
+            {[['members','Family members','Explore profiles and family connections.'],['clan','Our heritage','Preserve clan names and ancestral origins.'],['events','Life & memories','Record the milestones that shape your story.']].map(([key,title,description]) => <button type="button" key={key} className="overview-shortcut" onClick={() => setActiveTab(key)}><NavGlyph name={key}/><h3>{title}</h3><p>{description}</p><span>Explore ↗</span></button>)}
+          </section>
+        </>}
 
-      {feedback && <p className="feedback">{feedback}</p>}
+        {activeTab === 'members' && <section className="panel member-directory">
+          <div className="directory-head"><div><h2>All relatives</h2><p className="muted">{directoryPeople.length} of {people.length} family members</p></div><label>Find a relative<input type="search" value={memberQuery} onChange={event => setMemberQuery(event.target.value)} placeholder="Search by name…"/></label></div>
+          {!directoryPeople.length && <div className="empty-state">No family members match. Add a relative or change your search.</div>}
+          <div className="directory-grid">{directoryPeople.map(person => {
+            const photo = photos.find(item => item.id === person.profilePhotoId && item.status === 'approved')
+            return <article className="directory-person" key={person.id}><div className="avatar-wrap">{photo ? <img src={photo.sourceUrl} alt=""/> : <span>{initials(person)}</span>}</div><h3>{fullName(person)}</h3><p>{person.deceased ? 'In remembrance' : 'Living'}{person.dateOfBirthYearEstimate ? ' · Born c. ' + person.dateOfBirthYearEstimate : ''}</p><div className="actions"><button type="button" className="btn-ghost" onClick={() => { setActiveTab('tree'); focusPerson(person.id) }}>View in tree</button><button type="button" className="btn-ghost" onClick={() => openEditPersonModal(person)}>Edit profile</button></div></article>
+          })}</div>
+        </section>}
 
       {activeTab === 'tree' && (
         <section className="panel tree-panel">
           <div className="panel-head">
-            <h2>Interactive Family Tree</h2>
+            <div className="tree-heading"><p className="eyebrow">LINEAGE WORKSPACE</p><h2>Explore generations</h2><p className="muted">{people.length} members · {allGenerations.length} generations</p></div>
             <div className="toolbar">
               <label>
                 Search
@@ -2400,17 +2183,22 @@ function App() {
                 Zoom
                 <input
                   type="range"
-                  min="0.7"
-                  max="1.5"
-                  step="0.1"
+                  min="0.25"
+                  max="2"
+                  step="0.05"
                   value={treeZoom}
-                  onChange={(event) => setTreeZoom(Number(event.target.value))}
+                  onChange={(event) => adjustZoom(Number(event.target.value))}
                 />
               </label>
 
               <div className="toolbar-actions">
+                <button type="button" className="btn-ghost" aria-label="Zoom out" onClick={() => adjustZoom(treeZoom - 0.1)}>−</button>
+                <span className="zoom-value">{Math.round(treeZoom * 100)}%</span>
+                <button type="button" className="btn-ghost" aria-label="Zoom in" onClick={() => adjustZoom(treeZoom + 0.1)}>+</button>
+                <button type="button" className="btn-ghost" onClick={fitTree}>Fit tree</button>
+                <button type="button" className="btn-ghost" onClick={() => adjustZoom(1)}>Reset zoom</button>
                 <button type="button" className="btn-primary" onClick={() => setShowAddPersonModal(true)}>
-                  Add New Person
+                  + Add person
                 </button>
                 <button type="button" className="btn-ghost" onClick={undoLastChange} disabled={historyStack.length === 0}>
                   Undo
@@ -2424,9 +2212,16 @@ function App() {
             </div>
           </div>
 
-          <div className="tree-and-profile">
-            <div className="tree-scroll" aria-label="Tree panning area">
-              <div className="tree-canvas" style={{ transform: `scale(${treeZoom})` }} ref={treeCanvasRef}>
+          {layoutIssues.length > 0 && <p className="feedback" role="alert">{layoutIssues.length} older connection(s) cannot be drawn consistently. Select the affected person and use Manage relationships to review them. No records have been deleted.</p>}
+          {searchActive && <div className="tree-search-results" aria-live="polite">
+            <span>{filteredPeople.length} matching {filteredPeople.length === 1 ? 'person' : 'people'}</span>
+            {filteredPeople.slice(0, 30).map(person => <button key={person.id} type="button" className="btn-ghost" onClick={() => focusPerson(person.id)}>{fullName(person)}</button>)}
+            {filteredPeople.length > 30 && <span>Refine your search to see more.</span>}
+            <button type="button" className="btn-ghost" onClick={() => setSearch('')}>Clear</button>
+          </div>}
+          <div className={'tree-and-profile' + (!selectedPerson ? ' no-profile' : '')}>
+            <div ref={treeScrollRef} className={'tree-scroll' + (isPanning ? ' is-panning' : '')} aria-label="Tree panning area" tabIndex={0} onPointerDown={beginPan} onPointerMove={movePan} onPointerUp={endPan} onPointerCancel={endPan} onLostPointerCapture={endPan}>
+              <div className="tree-canvas" style={{ zoom: treeZoom }} ref={treeCanvasRef}>
                 <svg
                   className="connector-layer"
                   width={connectorSize.width}
@@ -2439,12 +2234,12 @@ function App() {
                     <path
                       key={line.id}
                       d={line.d}
-                      className={line.kind === 'spouse' ? 'connector-path connector-path-spouse' : 'connector-path'}
+                      className={['connector-path', line.kind === 'spouse' ? 'connector-path-spouse' : '', line.kind === 'non-biological' ? 'connector-path-non-biological' : ''].filter(Boolean).join(' ')}
                     />
                   ))}
                 </svg>
                 {lineageLevels.length === 0 ? (
-                  <div className="empty-state">No tree nodes match your search.</div>
+                  <div className="empty-state">No visible family members. Add a person or reveal hidden branches.</div>
                 ) : (
                   lineageLevels.map((level, levelIndex) => (
                     <div key={`generation-${level.generation || levelIndex + 1}`}>
@@ -2476,13 +2271,13 @@ function App() {
                                 return (
                                   <article
                                     key={person.id}
-                                    className={isCenter ? 'person-node is-center' : 'person-node'}
+                                    className={['person-node', isCenter ? 'is-center' : '', searchMatches.has(person.id) ? 'is-search-match' : ''].filter(Boolean).join(' ')}
                                     data-person-id={person.id}
                                     onClick={() => selectPerson(person.id)}
                                     role="button"
                                     tabIndex={0}
                                     onKeyDown={(event) => {
-                                      if (event.key === 'Enter') selectPerson(person.id)
+                                      if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); selectPerson(person.id) }
                                     }}
                                   >
                                     <div className="avatar-wrap">
@@ -2543,7 +2338,8 @@ function App() {
 
             {selectedPerson && (
               <aside className="profile-panel">
-                <h3>{fullName(selectedPerson)}</h3>
+                <p className="eyebrow">MEMBER PROFILE</p>
+                <div className="profile-identity"><div className="avatar-wrap">{photos.find(p => p.id === selectedPerson.profilePhotoId && p.status === 'approved') ? <img src={photos.find(p => p.id === selectedPerson.profilePhotoId && p.status === 'approved').sourceUrl} alt=""/> : <span>{initials(selectedPerson)}</span>}</div><h3>{fullName(selectedPerson)}</h3></div>
                 <button type="button" className="btn-ghost" onClick={() => openEditPersonModal(selectedPerson)}>
                   Edit Card
                 </button>
@@ -2580,6 +2376,39 @@ function App() {
                     </button>
                   ))}
                 </div>
+                <details className="relationship-editor">
+                  <summary>Manage relationships</summary>
+                  {relationships.filter(r => r.type === 'parent' ? r.parentId === selectedPersonId || r.childId === selectedPersonId : r.type === 'spouse' && (r.personAId === selectedPersonId || r.personBId === selectedPersonId)).map(r => {
+                    const otherId = r.type === 'parent' ? (r.parentId === selectedPersonId ? r.childId : r.parentId) : (r.personAId === selectedPersonId ? r.personBId : r.personAId)
+                    const label = r.type === 'spouse' ? 'Partner' : r.parentId === selectedPersonId ? 'Child' : 'Parent'
+                    return <div className="relationship-row" key={r.id}>
+                      <strong>{label}: {peopleById[otherId] ? fullName(peopleById[otherId]) : 'Missing person'}</strong>
+                      <select aria-label={label + ' relationship type'} value={r.mode || (r.type === 'parent' ? 'biological' : 'partner')} onChange={event => updateRelationshipMode(r.id, event.target.value)}>
+                        {(r.type === 'parent' ? ['biological', 'adoptive', 'step'] : ['married', 'partner', 'divorced', 'separated', 'widowed']).map(mode => <option key={mode} value={mode}>{mode}</option>)}
+                      </select>
+                      <button type="button" className="btn-ghost" onClick={() => removeRelationship(r.id)}>Remove connection</button>
+                    </div>
+                  })}
+                  <form className="stack" onSubmit={addExistingRelationship}>
+                    <label>Connect existing person
+                      <select required value={relationForm.otherId} onChange={e => setRelationForm(current => ({ ...current, otherId: e.target.value }))}>
+                        <option value="">Choose person</option>
+                        {people.filter(p => p.id !== selectedPersonId).map(p => <option key={p.id} value={p.id}>{fullName(p)}</option>)}
+                      </select>
+                    </label>
+                    <label>Relationship to selected person
+                      <select value={relationForm.kind} onChange={e => setRelationForm(current => ({ ...current, kind: e.target.value, mode: e.target.value === 'spouse' ? 'partner' : 'biological' }))}>
+                        <option value="parent">Parent</option><option value="child">Child</option><option value="spouse">Partner</option>
+                      </select>
+                    </label>
+                    <label>Type
+                      <select value={relationForm.mode} onChange={e => setRelationForm(current => ({ ...current, mode: e.target.value }))}>
+                        {(relationForm.kind === 'spouse' ? ['partner','married','divorced','separated','widowed'] : ['biological','adoptive','step']).map(mode => <option key={mode} value={mode}>{mode}</option>)}
+                      </select>
+                    </label>
+                    <button className="btn-primary" type="submit">Add connection</button>
+                  </form>
+                </details>
                 <p>{selectedPerson.notes || 'No profile notes yet.'}</p>
               </aside>
             )}
@@ -3843,7 +3672,8 @@ function App() {
           </article>
         </section>
       )}
-    </main>
+      </main>
+    </div>
   )
 }
 

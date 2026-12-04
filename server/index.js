@@ -1,13 +1,14 @@
 import express from 'express'
 import cors from 'cors'
 import dotenv from 'dotenv'
-import { initDb, hashPassword, generateToken, getUserByUsername, getUserByToken, createUser, getUserData, upsertUserData } from './db.js'
+import { initDb, hashPassword, generateToken, getUserByUsername, getUserByToken, createUser, upsertUserData, verifyPassword, rotateSession, revokeSession } from './db.js'
+import { validateAccountData, migrateAccountData } from '../src/treeData.js'
+import { validateRelationshipChanges } from '../src/treeEngine.js'
 
 dotenv.config()
 
 const app = express()
 const port = process.env.PORT || 4000
-const googleClientId = process.env.GOOGLE_CLIENT_ID || ''
 
 const defaultLocalOrigins = [
   'http://localhost:5173',
@@ -35,7 +36,10 @@ app.use(
     credentials: true,
   }),
 )
-app.use(express.json())
+app.use(express.json({ limit: '5mb' }))
+
+// Keep rejected async route promises inside Express's error handling.
+const route = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next)
 
 function getBearerToken(req) {
   const header = req.headers.authorization || ''
@@ -43,7 +47,7 @@ function getBearerToken(req) {
   return match ? match[1] : ''
 }
 
-async function requireAuth(req, res, next) {
+const requireAuth = route(async (req, res, next) => {
   const token = getBearerToken(req)
   if (!token) {
     return res.status(401).json({ error: 'Missing authorization token' })
@@ -54,12 +58,12 @@ async function requireAuth(req, res, next) {
   }
   req.user = user
   next()
-}
+})
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', route(async (req, res) => {
   const { username, password, fullName } = req.body || {}
-  if (!username || !password || !fullName) {
-    return res.status(400).json({ error: 'username, password, and fullName are required' })
+  if (typeof username !== 'string' || typeof password !== 'string' || typeof fullName !== 'string' || !username.trim() || !fullName.trim() || password.length < 8 || password.length > 256 || username.length > 254 || fullName.length > 200) {
+    return res.status(400).json({ error: 'Enter a username, full name and a password of 8–256 characters.' })
   }
   const normalized = username.trim().toLowerCase()
   const existing = await getUserByUsername(normalized)
@@ -75,73 +79,62 @@ app.post('/api/auth/register', async (req, res) => {
     token: generateToken(),
     createdAt: new Date().toISOString(),
   })
-  await upsertUserData(user.id, {})
-  return res.json({ user: { id: user.id, username: user.username, fullName: user.fullName, provider: user.provider }, token: user.token, data: {} })
-})
+  return res.json({ user: { id: user.id, username: user.username, fullName: user.fullName, provider: user.provider }, token: user.token, data: {}, revision: 0 })
+}))
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', route(async (req, res) => {
   const { username, password } = req.body || {}
-  if (!username || !password) {
+  if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password || password.length > 256 || username.length > 254) {
     return res.status(400).json({ error: 'username and password are required' })
   }
   const normalized = username.trim().toLowerCase()
   const user = await getUserByUsername(normalized)
-  if (!user || user.provider !== 'local' || user.passwordHash !== hashPassword(password)) {
+  if (!user || user.provider !== 'local' || !verifyPassword(password, user.passwordHash)) {
     return res.status(401).json({ error: 'Invalid username or password' })
   }
-  return res.json({ user: { id: user.id, username: user.username, fullName: user.fullName, provider: user.provider }, token: user.token, data: (await getUserData(user.id)) || {} })
+  const token = await rotateSession(user, password)
+  return res.json({ user: { id: user.id, username: user.username, fullName: user.fullName, provider: user.provider }, token, data: user.data || {}, revision: user.revision || 0 })
+}))
+
+app.get('/api/userdata', requireAuth, (req, res) => {
+  res.json({ user: { id: req.user.id, username: req.user.username, fullName: req.user.fullName, provider: req.user.provider }, data: req.user.data || {}, revision: req.user.revision || 0 })
 })
 
-app.post('/api/auth/google', async (req, res) => {
-  const { id_token } = req.body || {}
-  if (!id_token) {
-    return res.status(400).json({ error: 'Missing id_token' })
+app.post('/api/userdata', requireAuth, route(async (req, res) => {
+  const { data, revision } = req.body || {}
+  if (!Number.isSafeInteger(revision) || revision < 0) return res.status(400).json({ error: 'Invalid save revision.' })
+  const error = validateAccountData(data)
+  if (error) return res.status(400).json({ error })
+  // Validate new connections without preventing recovery of legacy trees with existing invalid edges.
+  const previous = migrateAccountData(req.user.data || {}).treeData
+  const signature = r => JSON.stringify([r.id, r.type, r.parentId, r.childId, r.personAId, r.personBId])
+  for (const tree of data.familyTrees) {
+    const records = data.treeData[tree.id]
+    if (records.people.some(p => !p || typeof p.id !== 'string') || records.relationships.some(r => !r || typeof r.id !== 'string')) return res.status(400).json({ error: 'Invalid member or relationship record.' })
+    if (new Set(records.people.map(p => p.id)).size !== records.people.length) return res.status(400).json({ error: 'Duplicate member ID.' })
+    const known = new Set((previous[tree.id]?.relationships || []).map(signature))
+    const existing = records.relationships.filter(r => known.has(signature(r)))
+    const additions = records.relationships.filter(r => !known.has(signature(r)))
+    const relationshipError = validateRelationshipChanges(records.people, existing, additions)
+    if (relationshipError) return res.status(400).json({ error: relationshipError })
   }
-  if (!googleClientId) {
-    return res.status(500).json({ error: 'Google client ID not configured on the server.' })
-  }
+  const saved = await upsertUserData(req.user.id, data, revision, getBearerToken(req))
+  if (!saved) return res.status(409).json({ error: 'Newer data or session detected. Reload before saving.' })
+  res.json({ success: true, revision: saved.revision })
+}))
 
-  const googleResponse = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(id_token)}`)
-  if (!googleResponse.ok) {
-    return res.status(401).json({ error: 'Invalid Google token' })
-  }
-  const profile = await googleResponse.json()
-  if (profile.aud !== googleClientId) {
-    return res.status(401).json({ error: 'Google token audience does not match' })
-  }
-  const normalized = (profile.email || '').trim().toLowerCase()
-  if (!normalized) {
-    return res.status(400).json({ error: 'Google profile is missing an email' })
-  }
-
-  let user = await getUserByUsername(normalized)
-  if (!user) {
-    user = await createUser({
-      id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      username: normalized,
-      passwordHash: hashPassword('google'),
-      fullName: profile.name || profile.email,
-      provider: 'google',
-      token: generateToken(),
-      createdAt: new Date().toISOString(),
-    })
-    await upsertUserData(user.id, {})
-  } else if (user.provider !== 'google') {
-    return res.status(400).json({ error: 'Email is already registered with a local account' })
-  }
-
-  return res.json({ user: { id: user.id, username: user.username, fullName: user.fullName, provider: user.provider }, token: user.token, data: (await getUserData(user.id)) || {} })
-})
-
-app.get('/api/userdata', requireAuth, async (req, res) => {
-  const data = (await getUserData(req.user.id)) || {}
-  res.json({ user: { id: req.user.id, username: req.user.username, fullName: req.user.fullName, provider: req.user.provider }, data })
-})
-
-app.post('/api/userdata', requireAuth, async (req, res) => {
-  const data = req.body || {}
-  await upsertUserData(req.user.id, data)
+app.post('/api/auth/logout', requireAuth, route(async (req, res) => {
+  await revokeSession(req.user.id, getBearerToken(req))
   res.json({ success: true })
+}))
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error)
+  if (error.code === 11000) return res.status(409).json({ error: 'Username already exists.' })
+  if (error.type === 'entity.too.large') return res.status(413).json({ error: 'Family data exceeds the save limit.' })
+  if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON.' })
+  console.error('Request failed:', error.name)
+  res.status(500).json({ error: 'The server could not complete the request.' })
 })
 
 async function startServer() {
