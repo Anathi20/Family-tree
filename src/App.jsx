@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
-import { login as apiLogin, register as apiRegister, getUserData as apiGetUserData, saveUserData as apiSaveUserData, googleSignIn, setAuthToken as apiSetAuthToken, clearAuthToken as apiClearAuthToken } from './api.js'
+import { login as apiLogin, register as apiRegister, getUserData as apiGetUserData, saveUserData as apiSaveUserData, setAuthToken as apiSetAuthToken, clearAuthToken as apiClearAuthToken } from './api.js'
 
 const INVITE_EXPIRY_DAYS = 14
 const DEFAULT_TIMEZONE = 'Africa/Johannesburg'
@@ -9,7 +9,6 @@ const CURRENT_USER = {
   id: 'u-owner',
   fullName: 'Tree Owner',
 }
-const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || ''
 
 function id(prefix) {
   return `${prefix}-${Math.random().toString(36).slice(2, 8)}-${Date.now()}`
@@ -26,8 +25,9 @@ function calculateAge(dateOfBirth, dateOfDeath, dateOfBirthYearEstimate) {
   const end = toDate(dateOfDeath) || new Date()
 
   if (!birth) {
+    if (dateOfBirthYearEstimate == null || String(dateOfBirthYearEstimate).trim() === '') return null
     const estimatedYear = Number(dateOfBirthYearEstimate)
-    if (!Number.isFinite(estimatedYear)) return null
+    if (!Number.isInteger(estimatedYear) || estimatedYear < 1 || estimatedYear > end.getFullYear()) return null
     const ageFromYear = end.getFullYear() - estimatedYear
     return ageFromYear >= 0 ? ageFromYear : null
   }
@@ -74,26 +74,6 @@ const seedPhotos = []
 
 const authStorageKey = 'familyTree.authToken'
 
-function hashPassword(password) {
-  let hash = 0
-  for (let i = 0; i < password.length; i += 1) {
-    hash = (hash << 5) - hash + password.charCodeAt(i)
-    hash |= 0
-  }
-  return hash.toString(36)
-}
-
-function decodeJwt(token) {
-  if (!token) return null
-  const [, payload] = token.split('.')
-  if (!payload) return null
-  try {
-    return JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')))
-  } catch {
-    return null
-  }
-}
-
 function getInitialAuthToken() {
   if (typeof window === 'undefined') return ''
   return window.localStorage.getItem(authStorageKey) || ''
@@ -135,6 +115,7 @@ function isExpired(expiresAt) {
 function nextBirthday(person) {
   if (!person.dateOfBirth || person.deceased) return null
   const today = new Date()
+  today.setHours(0, 0, 0, 0)
   const birth = toDate(person.dateOfBirth)
   if (!birth) return null
   const next = new Date(today.getFullYear(), birth.getMonth(), birth.getDate())
@@ -198,7 +179,8 @@ function isChildOfSpousePair(personId, relationships) {
 }
 
 function buildGenerations(people, relationships, collapsedMap) {
-  const parentRelationships = relationships.filter((relationship) => relationship.type === 'parent')
+  const knownIds = new Set(people.map((person) => person.id))
+  const parentRelationships = relationships.filter((relationship) => relationship.type === 'parent' && knownIds.has(relationship.parentId) && knownIds.has(relationship.childId))
   const spouseRelationships = relationships.filter((relationship) => relationship.type === 'spouse')
   const allPersonIds = people.map((person) => person.id)
 
@@ -226,7 +208,7 @@ function buildGenerations(people, relationships, collapsedMap) {
   }
 
   spouseRelationships.forEach((relationship) => {
-    union(relationship.personAId, relationship.personBId)
+    if (parent.has(relationship.personAId) && parent.has(relationship.personBId)) union(relationship.personAId, relationship.personBId)
   })
 
   const membersByRoot = new Map()
@@ -243,7 +225,10 @@ function buildGenerations(people, relationships, collapsedMap) {
   })
 
   let changed = true
-  while (changed) {
+  let passes = 0
+  // Bound relaxation so contradictory imported relationships cannot freeze the UI.
+  while (changed && passes < Math.max(1, allPersonIds.length + 1)) {
+    passes += 1
     changed = false
 
     // Parent-first normalization (constrained): lift only root-like parent components so untouched branches stay fixed.
@@ -575,7 +560,6 @@ function App() {
   const [authLoading, setAuthLoading] = useState(Boolean(initialAppState.authToken))
   const [authMode, setAuthMode] = useState('login')
   const [authForm, setAuthForm] = useState({ username: '', password: '', fullName: '' })
-  const googleButtonRef = useRef(null)
   const [showTreeChooser, setShowTreeChooser] = useState(false)
   const [familyTrees, setFamilyTrees] = useState([])
   const [activeTreeId, setActiveTreeId] = useState('')
@@ -697,73 +681,11 @@ function App() {
   const [photoForm, setPhotoForm] = useState({ personId: '', sourceUrl: '' })
   const [treeLinkForm, setTreeLinkForm] = useState({ personId: '', linkedTreeName: '', requestType: 'marriage' })
 
+  const saveQueueRef = useRef(Promise.resolve())
   const activeUser = currentUser || CURRENT_USER
 
-  const handleGoogleCredentialResponse = useCallback(
-    async (response) => {
-      const credential = response?.credential
-      if (!credential) {
-        setFeedback('Google authentication failed.')
-        return
-      }
-      const result = await googleSignIn(credential)
-      if (result.error) {
-        setFeedback(result.error)
-        return
-      }
-      apiSetAuthToken(result.token)
-      setAuthToken(result.token)
-      setCurrentUser(result.user)
-      setShowTreeChooser(true)
-      restoreUserState(result.data || {})
-      setFeedback(`Signed in with Google as ${result.user.fullName}.`)
-    },
-    [],
-  )
-
   useEffect(() => {
-    if (!GOOGLE_CLIENT_ID || typeof window === 'undefined') return
-    if (currentUser || authLoading) return
-
-    let cancelled = false
-    const renderGoogleButton = () => {
-      if (cancelled) return false
-      if (!window.google?.accounts?.id || !googleButtonRef.current) return false
-
-      googleButtonRef.current.innerHTML = ''
-      window.google.accounts.id.initialize({
-        client_id: GOOGLE_CLIENT_ID,
-        callback: handleGoogleCredentialResponse,
-        ux_mode: 'popup',
-      })
-      window.google.accounts.id.renderButton(googleButtonRef.current, {
-        theme: 'outline',
-        size: 'large',
-        width: '100%',
-      })
-      return true
-    }
-
-    if (renderGoogleButton()) {
-      return () => {
-        cancelled = true
-      }
-    }
-
-    const check = setInterval(() => {
-      if (renderGoogleButton()) {
-        clearInterval(check)
-      }
-    }, 200)
-
-    return () => {
-      cancelled = true
-      clearInterval(check)
-    }
-  }, [handleGoogleCredentialResponse, currentUser, authLoading])
-
-  useEffect(() => {
-    if (!authToken) {
+    if (!authToken || currentUser) {
       setAuthLoading(false)
       return
     }
@@ -794,7 +716,7 @@ function App() {
 
   useEffect(() => {
     if (!currentUser) return
-    apiSaveUserData({
+    const payload = {
       familyTrees,
       activeTreeId,
       people,
@@ -809,8 +731,15 @@ function App() {
       notificationLog,
       hiddenCards,
       selectedPersonId,
+    }
+    const token = authToken
+    saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(async () => {
+      if (!token || window.localStorage.getItem(authStorageKey) !== token) return
+      const result = await apiSaveUserData(payload)
+      if (window.localStorage.getItem(authStorageKey) !== token) return
+      if (!result?.success) setFeedback('Changes could not be saved. Check your connection and make another edit to retry before leaving.')
     })
-  }, [currentUser, familyTrees, activeTreeId, people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId])
+  }, [currentUser, authToken, familyTrees, activeTreeId, people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId])
 
   function restoreUserState(data) {
     setFamilyTrees(data.familyTrees || [])
@@ -891,6 +820,16 @@ function App() {
     setHiddenCards(cleared.hiddenCards)
     setSelectedPersonId(cleared.selectedPersonId)
     setShowCreateTreeForm(false)
+    setHistoryStack([])
+    setCollapsed({})
+    setSearch('')
+    setActiveTab('tree')
+    setShowAddPersonModal(false)
+    setShowQuickAddModal(false)
+    setShowEditPersonModal(false)
+    setShowPartnerModal(false)
+    setEditPersonForm(null)
+    setDeleteCandidateId('')
     setFeedback('Logged out successfully.')
   }
 
@@ -1409,6 +1348,11 @@ function App() {
           relationship.personBId !== personId,
       ),
     )
+    setPhotos((current) => current.filter((item) => item.personId !== personId))
+    setInvitations((current) => current.filter((item) => item.personId !== personId))
+    setLifeEvents((current) => current.filter((item) => item.personId !== personId))
+    setTreeLinkRequests((current) => current.filter((item) => item.personId !== personId))
+    setNotificationLog((current) => current.filter((item) => !lifeEvents.some((event) => event.personId === personId && event.id === item.eventId)))
     setHiddenCards((current) => {
       if (!current[personId]) return current
       const next = { ...current }
@@ -2102,14 +2046,14 @@ function App() {
   const authHighlights =
     authMode === 'login'
       ? [
-          'Private, local-first family data',
+          'Private family archive',
           'Fast access to your saved trees',
-          'Optional Google sign-in support',
+          'Sign in with your username and password',
         ]
       : [
           'Create a secure family archive',
           'Add relatives, events, and photos later',
-          'Switch to Google sign-in anytime',
+          'Keep your family history in one place',
         ]
 
   if (authLoading) {
@@ -2160,7 +2104,7 @@ function App() {
                   <p className="auth-note">
                     {authMode === 'login'
                       ? 'Enter your account details to continue managing your tree.'
-                      : 'Create a secure account to save your family tree data locally.'}
+                      : 'Create a secure account to save your family tree data.'}
                   </p>
                 </div>
                 <div className="auth-toggle">
@@ -2224,12 +2168,6 @@ function App() {
                   </button>
                 </div>
               </form>
-              <div className="google-signin-block">
-                <div className="google-button-box" ref={googleButtonRef} />
-                {!GOOGLE_CLIENT_ID && (
-                  <p className="muted">Set VITE_GOOGLE_CLIENT_ID in your .env file to enable real Google sign-in.</p>
-                )}
-              </div>
               {feedback && <p className="feedback auth-feedback">{feedback}</p>}
             </div>
           </div>
@@ -2331,7 +2269,7 @@ function App() {
     <main className="app-shell">
       <header className="hero">
         <div>
-          <p className="eyebrow">Single-User Focus Mode</p>
+          <p className="eyebrow">Your family heritage</p>
           <h1>{APP_NAME}</h1>
           <p className="subcopy">
             {familyTree.name}: unlimited generations, culturally aware lineage records, and direct publishing for one owner.
@@ -2482,7 +2420,7 @@ function App() {
                                     role="button"
                                     tabIndex={0}
                                     onKeyDown={(event) => {
-                                      if (event.key === 'Enter') selectPerson(person.id)
+                                      if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); selectPerson(person.id) }
                                     }}
                                   >
                                     <div className="avatar-wrap">
