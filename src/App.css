@@ -1083,3 +1083,111 @@ body{background:#fff}
 @media(max-width:1150px){.editorial-header{gap:12px;grid-template-columns:minmax(160px,1fr) auto minmax(50px,1fr);padding-inline:25px}.editorial-nav{gap:19px}.account-menu-name{display:none}.editorial-shell .tree-panel .panel-head{flex-wrap:wrap}.editorial-shell .tree-panel .toolbar{justify-content:flex-start;flex-basis:100%}.editorial-shell .tree-and-profile{grid-template-columns:minmax(0,1fr) 275px}.heritage-cover{min-height:440px}.cover-art{min-height:400px}}
 @media(max-width:850px){.editorial-header{grid-template-columns:1fr auto;padding:14px 20px;gap:14px;min-height:0}.editorial-account{grid-column:2;grid-row:1}.editorial-nav{grid-row:2;grid-column:1/-1;gap:25px;overflow-x:auto;margin-inline:-20px;padding:5px 20px 11px}.nav-link:after{bottom:-7px}.editorial-main{padding-inline:20px}.heritage-cover{grid-template-columns:1fr}.cover-copy{padding:30px 0 35px}.cover-copy h1{font-size:clamp(4.1rem,10vw,6.3rem)}.cover-art{min-height:330px;height:clamp(330px,65vw,470px)}.cover-engraving{max-height:100%;width:auto;max-width:100%}.archive-numbers>div{padding:0 14px}.portrait-strip{grid-template-columns:repeat(3,minmax(0,1fr))}.chapter-tile{padding:20px 16px}.chapter-tile h3{font-size:1.9rem}.editorial-shell .tree-and-profile{grid-template-columns:1fr}.editorial-shell .profile-panel{border-left:0;border-top:1px solid var(--line);max-height:none}.editorial-shell .tree-scroll{height:56vh;min-height:340px}.editorial-shell .tree-heading{flex-wrap:wrap}.editorial-shell .tree-legend .tree-hint{margin-left:0}.auth-card--login{grid-template-columns:1fr}.editorial-auth-art{min-height:auto;padding:24px;gap:18px}.auth-art-inner{padding:5px 0;gap:8px}.editorial-auth-art h2{font-size:3.5rem}.auth-engraving{width:210px;margin:-12px 0}.auth-art-footer{display:none}.auth-panel{padding:35px 24px 50px}.auth-panel-kicker{display:none}}
 @media(max-width:500px){.editorial-header{padding:12px 15px;gap:10px}.editorial-wordmark>span{font-size:1.52rem}.editorial-wordmark svg{width:30px;height:30px}.editorial-nav{margin-inline:-15px;padding-inline:15px;gap:22px}.nav-link{font-size:.73rem}.editorial-main{padding-inline:15px}.editorial-context{padding:13px 0}.editorial-context .save-pill{font-size:.6rem}.cover-copy h1{font-size:clamp(3.65rem,13vw,5.5rem);margin:20px 0}.cover-copy>p:not(.eyebrow){font-size:.83rem}.cover-actions{gap:12px}.cover-caption{margin-top:28px}.cover-art{height:330px;min-height:0}.archive-numbers{grid-template-columns:repeat(2,minmax(0,1fr));padding:0}.archive-numbers>div{padding:18px 12px!important;border-bottom:1px solid var(--line)}.archive-numbers>div:nth-child(2){border-right:0}.archive-numbers>div:nth-child(n+3){border-bottom:0}.archive-numbers strong{font-size:3.2rem}.editorial-section-head{align-items:start;flex-direction:column;gap:10px}.editorial-section-head h2{font-size:2.75rem}.portrait-strip{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.archive-empty{flex-wrap:wrap;padding:17px}.archive-empty .btn-primary{margin-left:0;width:100%}.chapter-grid{grid-template-columns:1fr}.chapter-tile{border-right:0;border-bottom:1px solid var(--line);padding:22px 0!important}.chapter-tile h3{margin-top:24px;font-size:2.4rem}.chapter-tile p{min-height:0}.archive-footer span:last-child{display:none}.editorial-shell .tree-panel .panel-head{padding:12px;gap:10px}.editorial-shell .tree-panel .toolbar .tree-search-field{max-width:none;flex-basis:100%}.editorial-shell .tree-scroll{padding:8px}.editorial-shell .tree-legend{gap:9px;font-size:.59rem;padding:12px}.editorial-shell .directory-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.editorial-shell .directory-person h3{font-size:1.4rem}.editorial-shell .directory-person .btn-ghost{font-size:.65rem}.editorial-auth-art .auth-brand span{font-size:1.7rem}.editorial-auth-art h2{font-size:3.15rem}.auth-engraving{width:180px}.editorial-auth-art .auth-note{font-size:.75rem}}
+
+/* HERITAGE motion system — measured, deliberate, interruptible. */
+:root {
+  --motion-quick: 150ms;
+  --motion-standard: 240ms;
+  --motion-page: 340ms;
+  --motion-ease: cubic-bezier(.22, 1, .36, 1);
+  --motion-exit: cubic-bezier(.4, 0, 1, 1);
+}
+@keyframes heritage-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes heritage-arrive { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes heritage-depart { from { opacity: 1; transform: translateY(0); } to { opacity: 0; transform: translateY(-4px); } }
+@keyframes heritage-dialog-in { from { opacity: 0; transform: translateY(12px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+@keyframes heritage-dialog-out { from { opacity: 1; transform: translateY(0) scale(1); } to { opacity: 0; transform: translateY(6px) scale(.99); } }
+@keyframes heritage-backdrop-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes heritage-art-in { from { opacity: 0; transform: scale(.985); } to { opacity: 1; transform: scale(1); } }
+
+/* Page changes: native snapshots preserve the persistent header; the fallback
+   only animates newly mounted page content, never remounts forms or tree data. */
+.editorial-header { view-transition-name: heritage-header; }
+::view-transition-group(root) { animation-duration: var(--motion-page); animation-timing-function: var(--motion-ease); }
+::view-transition-old(root) { animation: 150ms var(--motion-exit) both heritage-depart; }
+::view-transition-new(root) { animation: var(--motion-page) var(--motion-ease) both heritage-fade-in; }
+::view-transition-group(heritage-header) { animation-duration: var(--motion-page); }
+::view-transition-old(heritage-header) { animation: none; opacity: 0; }
+::view-transition-new(heritage-header) { animation: none; opacity: 1; }
+.editorial-shell:not(.native-transitions) .editorial-page-title,
+.editorial-shell:not(.native-transitions) .editorial-home,
+.editorial-shell:not(.native-transitions) .member-directory,
+.editorial-shell:not(.native-transitions) .panel.split,
+.editorial-shell:not(.native-transitions) .tree-panel { animation: heritage-fade-in var(--motion-page) var(--motion-ease) both; }
+
+/* A stable header with restrained interaction feedback. */
+.nav-link { transition: color var(--motion-standard) var(--motion-ease); }
+.nav-link::after { transition: transform var(--motion-standard) var(--motion-ease); transform-origin: center; }
+.nav-link:hover:not(.active)::after { transform: scaleX(.45); opacity: .45; }
+.editorial-wordmark, .account-menu-trigger, .family-switch-link { transition: opacity var(--motion-quick) ease, color var(--motion-quick) ease; }
+.editorial-wordmark:hover, .account-menu-trigger:hover, .family-switch-link:hover { opacity: .76; }
+.account-menu-trigger > span:last-child { transition: transform var(--motion-standard) var(--motion-ease); }
+.account-menu-trigger[aria-expanded="true"] > span:last-child { transform: rotate(180deg); }
+.editorial-account-menu {
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transform: translateY(-6px) scale(.985); transform-origin: top right;
+  transition: opacity 150ms ease, transform 200ms var(--motion-ease), visibility 0s 200ms;
+}
+.editorial-account-menu.is-open {
+  opacity: 1; visibility: visible; pointer-events: auto; transform: translateY(0) scale(1);
+  transition: opacity var(--motion-standard) var(--motion-ease), transform var(--motion-standard) var(--motion-ease), visibility 0s;
+}
+.editorial-account-menu button { transition: color var(--motion-quick) ease, background-color var(--motion-quick) ease; }
+.editorial-account-menu button:hover { color: var(--leaf); }
+
+/* Login and archive: avoid constant motion or long, blocking staggers. */
+.editorial-auth-art .auth-art-inner { animation: heritage-fade-in 480ms var(--motion-ease) both; }
+.editorial-auth-art .auth-engraving { animation: heritage-art-in 560ms var(--motion-ease) both; }
+.auth-panel .auth-head h2 { animation: heritage-arrive var(--motion-standard) var(--motion-ease) both; }
+.auth-panel .auth-toggle { position: relative; isolation: isolate; }
+.auth-panel .auth-toggle::before {
+  content: ""; position: absolute; z-index: -1; top: 4px; bottom: 4px; left: 4px;
+  width: calc((100% - 12px) / 2); border: 1px solid var(--line); background: white;
+  box-shadow: 0 2px 8px #123b2a0a; border-radius: 3px; box-sizing: border-box;
+  transition: transform var(--motion-standard) var(--motion-ease);
+}
+.auth-panel .auth-toggle.is-register::before { transform: translateX(calc(100% + 4px)); }
+.auth-panel .auth-toggle .auth-mode { position: relative; background: transparent; border-color: transparent; box-shadow: none; }
+.auth-panel .auth-toggle .auth-mode:hover { transform: none; }
+.auth-panel .auth-form > label { animation: heritage-fade-in var(--motion-standard) var(--motion-ease) both; }
+.cover-copy h1 { animation: heritage-arrive 420ms var(--motion-ease) both; }
+.cover-engraving { animation: heritage-art-in 480ms var(--motion-ease) both; }
+.cover-actions { animation: heritage-fade-in 300ms var(--motion-ease) both; }
+.native-transitions .cover-copy h1, .native-transitions .cover-engraving, .native-transitions .cover-actions { animation: none; }
+
+/* Touch targets and hover states move a few pixels, not the entire interface. */
+.editorial-shell .btn-primary, .editorial-shell .btn-ghost, .auth-panel .btn-primary, .text-link, .node-icon {
+  transition: background-color var(--motion-standard) var(--motion-ease), border-color var(--motion-standard) var(--motion-ease), color var(--motion-quick) ease, box-shadow var(--motion-standard) var(--motion-ease), transform var(--motion-standard) var(--motion-ease);
+}
+.editorial-shell .btn-primary:active:not(:disabled), .editorial-shell .btn-ghost:active:not(:disabled), .auth-panel .btn-primary:active:not(:disabled), .node-icon:active { transform: scale(.975); }
+.cover-actions .btn-primary span, .chapter-arrow, .portrait-arrow, .node-open { transition: transform var(--motion-standard) var(--motion-ease); }
+.portrait-frame img { transition: transform 450ms var(--motion-ease); }
+@media (hover:hover) and (pointer:fine) {
+  .cover-actions .btn-primary:hover span, .chapter-tile:hover .chapter-arrow, .portrait-tile:hover .portrait-arrow, .person-node:hover .node-open { transform: translate(2px,-2px); }
+  .portrait-tile:hover .portrait-frame img { transform: scale(1.035); }
+  .directory-person .avatar-wrap img { transition: transform 450ms var(--motion-ease); }
+  .directory-person:hover .avatar-wrap img { transform: scale(1.035); }
+}
+.editorial-shell .chapter-tile { transition: background-color var(--motion-standard) var(--motion-ease); }
+.editorial-shell .person-node { transition: border-color var(--motion-standard) var(--motion-ease), box-shadow var(--motion-standard) var(--motion-ease), background-color var(--motion-standard) var(--motion-ease); }
+/* Never translate or scale individual tree cards: their SVG edges must stay
+   attached. Zoom and drag are immediate; centring uses native smooth scrolling. */
+.editorial-shell .person-node.is-center { background: #fbfdfa; }
+.editorial-shell .profile-panel { animation: heritage-fade-in var(--motion-standard) var(--motion-ease) both; }
+.profile-identity { animation: heritage-arrive var(--motion-standard) var(--motion-ease) both; }
+.editorial-shell .save-pill i { transition: background-color var(--motion-standard) ease; }
+.tree-search-results { animation: heritage-fade-in var(--motion-quick) ease both; }
+.editorial-shell .feedback { animation: heritage-fade-in var(--motion-quick) ease both; }
+
+/* Modal content is retained for only the exit duration; inert blocks interaction. */
+.motion-presence { display: contents; }
+.motion-presence.is-exiting { pointer-events: none; }
+.motion-presence.is-exiting .modal-backdrop { pointer-events: none; }
+.modal-backdrop { animation: heritage-fade-in var(--motion-standard) var(--motion-ease) both; }
+.modal-card { animation: heritage-dialog-in 280ms var(--motion-ease) both; overscroll-behavior: contain; }
+.motion-presence.is-exiting .modal-backdrop { animation: heritage-backdrop-out 160ms ease both; }
+.motion-presence.is-exiting .modal-card { animation: heritage-dialog-out 160ms var(--motion-exit) both; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important; }
+}
