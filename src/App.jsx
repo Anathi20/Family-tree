@@ -400,7 +400,7 @@ function App() {
         setFeedback('Another session saved newer data. Your changes have not been saved. Keep this tab open to copy any unsaved details before reloading.')
       } else {
         if (sequence === saveSequenceRef.current) { saveResultRef.current = 'error'; setSaveState('error') }
-        setFeedback('Changes could not be saved. Retry before leaving this page.')
+        setFeedback(result?.error ? 'Changes could not be saved: ' + result.error : 'Changes could not be saved. Retry before leaving this page.')
       }
     })
   }, [currentUser, authToken, familyTrees, activeTreeId, people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId, retrySave])
@@ -593,6 +593,11 @@ function App() {
   const searchMatches = useMemo(() => new Set(search.trim() ? filteredPeople.map(p => p.id) : []), [search, filteredPeople])
   const searchActive = Boolean(search.trim())
 
+  const allGenerations = useMemo(() => buildGenerations(people, relationships), [people, relationships])
+  const layoutIssues = useMemo(() => {
+    const ranks = new Map(allGenerations.flatMap(row => row.peopleIds.map(personId => [personId, row.generation])))
+    return relationships.filter(r => r.type === 'parent' ? !ranks.has(r.parentId) || !ranks.has(r.childId) || ranks.get(r.parentId) >= ranks.get(r.childId) : r.type === 'spouse' && (!ranks.has(r.personAId) || !ranks.has(r.personBId) || ranks.get(r.personAId) !== ranks.get(r.personBId)))
+  }, [allGenerations, relationships])
   const lineageLevels = useMemo(
     () => {
       const childrenByParent = new Map()
@@ -618,7 +623,7 @@ function App() {
         })
       }
 
-      return buildGenerations(people, relationships)
+      return allGenerations
         .map((level) => ({
           ...level,
           peopleIds: level.peopleIds.filter(
@@ -628,7 +633,7 @@ function App() {
         }))
         .filter((level) => level.peopleIds.length > 0)
     },
-    [people, relationships, collapsed, hiddenCards],
+    [allGenerations, relationships, collapsed, hiddenCards],
   )
 
   const selectedPerson = peopleById[selectedPersonId]
@@ -1584,6 +1589,11 @@ function App() {
       setFeedback('First name and surname are required.')
       return
     }
+    const old = peopleById[editPersonForm.id]
+    if (old && (old.firstName !== editPersonForm.firstName || old.surname !== editPersonForm.surname || old.email !== editPersonForm.email)) {
+      const matches = possibleDuplicates(editPersonForm, people)
+      if (matches.length && !window.confirm('Possible duplicate: ' + matches.map(fullName).join(', ') + '. Save these details anyway?')) return
+    }
 
     captureSnapshot()
 
@@ -2177,6 +2187,7 @@ function App() {
             </div>
           </div>
 
+          {layoutIssues.length > 0 && <p className="feedback" role="alert">{layoutIssues.length} older connection(s) cannot be drawn consistently. Select the affected person and use Manage relationships to review them. No records have been deleted.</p>}
           {searchActive && <div className="tree-search-results" aria-live="polite">
             <span>{filteredPeople.length} matching {filteredPeople.length === 1 ? 'person' : 'people'}</span>
             {filteredPeople.slice(0, 30).map(person => <button key={person.id} type="button" className="btn-ghost" onClick={() => focusPerson(person.id)}>{fullName(person)}</button>)}
