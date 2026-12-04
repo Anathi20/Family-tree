@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
+import { emptyTreeData, migrateAccountData, withActiveTree } from './treeData.js'
 import { login as apiLogin, register as apiRegister, getUserData as apiGetUserData, saveUserData as apiSaveUserData, setAuthToken as apiSetAuthToken, clearAuthToken as apiClearAuthToken } from './api.js'
 
 const INVITE_EXPIRY_DAYS = 14
@@ -682,6 +683,12 @@ function App() {
   const [treeLinkForm, setTreeLinkForm] = useState({ personId: '', linkedTreeName: '', requestType: 'marriage' })
 
   const saveQueueRef = useRef(Promise.resolve())
+  const treeDataRef = useRef({})
+  const revisionRef = useRef(0)
+  const saveBlockedRef = useRef(false)
+  const [saveState, setSaveState] = useState('saved')
+  const [retrySave, setRetrySave] = useState(0)
+  const [migrationNotice, setMigrationNotice] = useState(false)
   const activeUser = currentUser || CURRENT_USER
 
   useEffect(() => {
@@ -704,7 +711,7 @@ function App() {
       }
       setCurrentUser(result.user)
       setShowTreeChooser(true)
-      restoreUserState(result.data || {})
+      restoreUserState(result.data || {}, result.revision)
       setAuthLoading(false)
     }
 
@@ -714,58 +721,91 @@ function App() {
     }
   }, [authToken])
 
-  useEffect(() => {
-    if (!currentUser) return
-    const payload = {
-      familyTrees,
-      activeTreeId,
-      people,
-      relationships,
-      invitations,
-      photos,
-      clanNames,
-      lifeEvents,
-      treeLinkRequests,
-      auditLog,
-      notificationPreferences,
-      notificationLog,
-      hiddenCards,
-      selectedPersonId,
-    }
-    const token = authToken
-    saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(async () => {
-      if (!token || window.localStorage.getItem(authStorageKey) !== token) return
-      const result = await apiSaveUserData(payload)
-      if (window.localStorage.getItem(authStorageKey) !== token) return
-      if (!result?.success) setFeedback('Changes could not be saved. Check your connection and make another edit to retry before leaving.')
-    })
-  }, [currentUser, authToken, familyTrees, activeTreeId, people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId])
+  function currentTreeRecords() {
+    return { people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId }
+  }
 
-  function restoreUserState(data) {
-    setFamilyTrees(data.familyTrees || [])
-    setActiveTreeId(data.activeTreeId || '')
-    setPeople(data.people || seedPeople)
-    setRelationships(data.relationships || seedRelationships)
-    setInvitations(data.invitations || seedInvitations)
-    setPhotos(data.photos || seedPhotos)
-    setClanNames(data.clanNames || seedClanNames)
-    setLifeEvents(data.lifeEvents || seedLifeEvents)
-    setTreeLinkRequests(data.treeLinkRequests || [])
-    setAuditLog(data.auditLog || [])
-    setNotificationPreferences(
-      data.notificationPreferences || {
-        remindersWindowDays: 7,
-        sendTime: '08:00',
-        showAgeOnBirthday: true,
-        channels: ['email', 'in_app'],
-      },
-    )
-    setNotificationLog(data.notificationLog || [])
-    setHiddenCards(data.hiddenCards || {})
-    setSelectedPersonId(data.selectedPersonId || '')
-    if (data.activeTreeId) {
-      setShowCreateTreeForm(false)
-    }
+  useEffect(() => {
+    if (!currentUser || !authToken || saveBlockedRef.current) return
+    treeDataRef.current = withActiveTree(treeDataRef.current, activeTreeId, currentTreeRecords())
+    const payload = { schemaVersion: 2, familyTrees, activeTreeId, treeData: treeDataRef.current }
+    const token = authToken
+    setSaveState('saving')
+    saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(async () => {
+      if (saveBlockedRef.current || window.localStorage.getItem(authStorageKey) !== token) return
+      const result = await apiSaveUserData(payload, revisionRef.current)
+      if (window.localStorage.getItem(authStorageKey) !== token) return
+      if (result?.success) {
+        revisionRef.current = result.revision
+        setSaveState('saved')
+      } else if (result?.status === 409) {
+        saveBlockedRef.current = true
+        setSaveState('conflict')
+        setFeedback('Another session saved newer data. Your changes have not been saved. Keep this tab open to copy any unsaved details before reloading.')
+      } else {
+        setSaveState('error')
+        setFeedback('Changes could not be saved. Retry before leaving this page.')
+      }
+    })
+  }, [currentUser, authToken, familyTrees, activeTreeId, people, relationships, invitations, photos, clanNames, lifeEvents, treeLinkRequests, auditLog, notificationPreferences, notificationLog, hiddenCards, selectedPersonId, retrySave])
+
+  function loadTreeRecords(records = emptyTreeData()) {
+    setPeople(records.people)
+    setRelationships(records.relationships)
+    setInvitations(records.invitations)
+    setPhotos(records.photos)
+    setClanNames(records.clanNames)
+    setLifeEvents(records.lifeEvents)
+    setTreeLinkRequests(records.treeLinkRequests)
+    setAuditLog(records.auditLog)
+    setNotificationPreferences(records.notificationPreferences)
+    setNotificationLog(records.notificationLog)
+    setHiddenCards(records.hiddenCards)
+    setSelectedPersonId(records.selectedPersonId)
+  }
+
+  function clearTreeWorkspace(surname = '') {
+    setHistoryStack([])
+    setCollapsed({})
+    setSearch('')
+    setTreeZoom(1)
+    setActiveTab('tree')
+    setShowAddPersonModal(false)
+    setShowQuickAddModal(false)
+    setShowEditPersonModal(false)
+    setShowPartnerModal(false)
+    setEditPersonForm(null)
+    setDeleteCandidateId('')
+    resetPersonForm()
+    setPartnerForm({ partnerOneId: '', partnerTwoId: '', relationshipMode: 'married' })
+    setInviteForm({ personId: '', email: '' })
+    setEventForm({ personId: '', eventType: 'new_business', title: '', description: '', eventDate: '', visibilityLevel: 'whole_tree', attachmentUrl: '' })
+    setClanForm({ surname, clanName: '', language: 'isiXhosa', description: '', originStory: '', notes: '' })
+    setPhotoForm({ personId: '', sourceUrl: '' })
+    setTreeLinkForm({ personId: '', linkedTreeName: '', requestType: 'marriage' })
+  }
+
+  function restoreUserState(data, revision = 0) {
+    const restored = migrateAccountData(data)
+    revisionRef.current = revision
+    saveBlockedRef.current = false
+    setSaveState('saved')
+    treeDataRef.current = restored.treeData
+    setFamilyTrees(restored.familyTrees)
+    setActiveTreeId(restored.activeTreeId)
+    loadTreeRecords(restored.treeData[restored.activeTreeId] || emptyTreeData())
+    clearTreeWorkspace(restored.familyTrees.find(tree => tree.id === restored.activeTreeId)?.surnameRoot || '')
+    setMigrationNotice(restored.migrated)
+    setShowCreateTreeForm(false)
+  }
+
+  function switchTree(tree) {
+    treeDataRef.current = withActiveTree(treeDataRef.current, activeTreeId, currentTreeRecords())
+    if (!Object.hasOwn(treeDataRef.current, tree.id)) treeDataRef.current = { ...treeDataRef.current, [tree.id]: emptyTreeData() }
+    loadTreeRecords(treeDataRef.current[tree.id])
+    clearTreeWorkspace(tree.surnameRoot)
+    setActiveTreeId(tree.id)
+    setShowTreeChooser(false)
   }
 
   async function signIn(username, password) {
@@ -778,7 +818,7 @@ function App() {
     setAuthToken(result.token)
     setCurrentUser(result.user)
     setShowTreeChooser(true)
-    restoreUserState(result.data || {})
+    restoreUserState(result.data || {}, result.revision)
     setFeedback(`Welcome back, ${result.user.fullName}.`)
     return true
   }
@@ -793,7 +833,7 @@ function App() {
     setAuthToken(result.token)
     setCurrentUser(result.user)
     setShowTreeChooser(true)
-    restoreUserState(result.data || {})
+    restoreUserState(result.data || {}, result.revision)
     setFeedback(`Account created. Logged in as ${result.user.fullName}.`)
     return true
   }
@@ -801,6 +841,11 @@ function App() {
   function signOut() {
     setCurrentUser(null)
     setShowTreeChooser(false)
+    treeDataRef.current = {}
+    revisionRef.current = 0
+    saveBlockedRef.current = false
+    setSaveState('saved')
+    setMigrationNotice(false)
     apiClearAuthToken()
     setAuthToken('')
     setAuthForm({ username: '', password: '', fullName: '' })
@@ -847,8 +892,7 @@ function App() {
       timezone: treeForm.timezone || DEFAULT_TIMEZONE,
     }
     setFamilyTrees((current) => [...current, newTree])
-    setActiveTreeId(newTree.id)
-    setShowTreeChooser(false)
+    switchTree(newTree)
     setShowCreateTreeForm(false)
     setTreeForm({ name: 'My Family Tree', surnameRoot: '', timezone: DEFAULT_TIMEZONE })
     setFeedback(`Created family tree "${newTree.name}".`)
@@ -857,8 +901,7 @@ function App() {
   function selectFamilyTree(treeId) {
     const selected = familyTrees.find((tree) => tree.id === treeId)
     if (!selected) return
-    setActiveTreeId(treeId)
-    setShowTreeChooser(false)
+    switchTree(selected)
     setFeedback(`Selected family tree "${selected.name}".`)
   }
 
@@ -1345,7 +1388,7 @@ function App() {
           relationship.parentId !== personId &&
           relationship.childId !== personId &&
           relationship.personAId !== personId &&
-          relationship.personBId !== personId,
+          relationship.personBId !== personId && relationship.personId !== personId,
       ),
     )
     setPhotos((current) => current.filter((item) => item.personId !== personId))
@@ -2191,6 +2234,7 @@ function App() {
               </div>
             </div>
 
+            {migrationNotice && <p className="feedback">Your previous records have been preserved in the last active tree. Older versions did not distinguish trees, so please review the records before reorganising them.</p>}
             {familyTrees.length > 0 ? (
               <div className="tree-selection-list">
                 {familyTrees.map((tree) => (
@@ -2259,6 +2303,9 @@ function App() {
             )}
 
             {feedback && <p className="feedback auth-feedback">{feedback}</p>}
+            <p role="status" className="muted">{saveState === 'saved' ? 'All changes saved' : saveState === 'saving' ? 'Saving…' : 'Unsaved changes'}</p>
+            {saveState === 'error' && <button type="button" className="btn-ghost" onClick={() => setRetrySave(n => n + 1)}>Retry save</button>}
+            <button type="button" className="btn-ghost" onClick={signOut}>Logout</button>
           </div>
         </section>
       </main>
@@ -2278,6 +2325,9 @@ function App() {
         <div className="hero-meta">
           <div className="timezone">Owner: {currentUser?.fullName || activeUser.fullName}</div>
           <div className="timezone">Timezone: {familyTree.timezone}</div>
+          <div role="status" className="timezone">{({saved: "All changes saved", saving: "Saving…", error: "Unsaved changes", conflict: "Save conflict — reload after preserving edits"})[saveState]}</div>
+          {saveState === "error" && <button type="button" className="btn-ghost" onClick={() => setRetrySave(n => n + 1)}>Retry save</button>}
+          <button type="button" className="btn-ghost" onClick={() => setShowTreeChooser(true)}>Switch family tree</button>
           <button type="button" className="btn-ghost" onClick={signOut}>
             Logout
           </button>
