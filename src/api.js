@@ -4,7 +4,7 @@ const API_BASE = import.meta.env.DEV
 
 async function request(path, options = {}) {
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) }
-  const authToken = window.localStorage.getItem('familyTree.authToken')
+  const authToken = options.token ?? window.localStorage.getItem('familyTree.authToken')
   if (authToken) {
     headers.Authorization = `Bearer ${authToken}`
   }
@@ -46,12 +46,12 @@ export async function getUserData() {
   return request('/userdata')
 }
 
-export async function saveUserData(data, revision) {
-  return request('/userdata', { method: 'POST', body: { data, revision } })
+export async function saveUserData(data, revision, token) {
+  return request('/userdata', { method: 'POST', token, body: { data, revision } })
 }
 
-export async function logout() {
-  return request('/auth/logout', { method: 'POST' })
+export async function logout(token) {
+  return request('/auth/logout', { method: 'POST', token })
 }
 
 export function setAuthToken(token) {
