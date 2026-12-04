@@ -867,3 +867,27 @@ textarea {
     min-width: 760px;
   }
 }
+
+/* Interactive tree workspace: scrollable zoom and stable connector geometry */
+.tree-and-profile.no-profile { grid-template-columns: minmax(0, 1fr); }
+.tree-scroll { cursor: grab; overscroll-behavior: contain; touch-action: pan-x pan-y; min-height: 320px; }
+.tree-scroll.is-panning, .tree-scroll.is-panning * { cursor: grabbing !important; user-select: none; }
+.tree-canvas { width: max-content; min-width: 100%; padding: 0 10px 34px; }
+.level-row { padding: 12px 0 48px; }
+.node-row { gap: 28px; align-items: flex-start; justify-content: center; }
+.partner-group, .single-group { gap: 14px; }
+.family-branch-lower { margin-top: 0; }
+.person-node { z-index: 2; width: 230px; min-width: 230px; max-width: 230px; overflow-wrap: anywhere; }
+.connector-layer { z-index: 1; }
+.connector-path-non-biological { stroke-dasharray: 5 4; }
+.person-node.is-search-match { outline: 3px solid #c79c39; outline-offset: 3px; }
+.tree-search-results { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
+.toolbar-actions { flex-wrap: wrap; align-items: center; }
+.zoom-value { font-variant-numeric: tabular-nums; min-width: 3.1rem; text-align: center; }
+.relationship-editor { margin: 14px 0; }
+.relationship-editor summary { cursor: pointer; font-weight: 600; margin-bottom: 12px; }
+.relationship-row { display: grid; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.relationship-editor form { margin-top: 14px; }
+.relationship-editor label { display: grid; gap: 4px; }
+.relationship-editor select { max-width: 100%; width: 100%; padding: 7px; }
+@media (max-width: 760px) { .tree-scroll { max-height: 65vh; } .tree-canvas { min-width: 100%; } }
