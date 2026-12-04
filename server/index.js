@@ -2,7 +2,8 @@ import express from 'express'
 import cors from 'cors'
 import dotenv from 'dotenv'
 import { initDb, hashPassword, generateToken, getUserByUsername, getUserByToken, createUser, upsertUserData, verifyPassword, rotateSession, revokeSession } from './db.js'
-import { validateAccountData } from '../src/treeData.js'
+import { validateAccountData, migrateAccountData } from '../src/treeData.js'
+import { validateRelationshipChanges } from '../src/treeEngine.js'
 
 dotenv.config()
 
@@ -104,6 +105,19 @@ app.post('/api/userdata', requireAuth, route(async (req, res) => {
   if (!Number.isSafeInteger(revision) || revision < 0) return res.status(400).json({ error: 'Invalid save revision.' })
   const error = validateAccountData(data)
   if (error) return res.status(400).json({ error })
+  // Validate new connections without preventing recovery of legacy trees with existing invalid edges.
+  const previous = migrateAccountData(req.user.data || {}).treeData
+  const signature = r => JSON.stringify([r.id, r.type, r.parentId, r.childId, r.personAId, r.personBId])
+  for (const tree of data.familyTrees) {
+    const records = data.treeData[tree.id]
+    if (records.people.some(p => !p || typeof p.id !== 'string') || records.relationships.some(r => !r || typeof r.id !== 'string')) return res.status(400).json({ error: 'Invalid member or relationship record.' })
+    if (new Set(records.people.map(p => p.id)).size !== records.people.length) return res.status(400).json({ error: 'Duplicate member ID.' })
+    const known = new Set((previous[tree.id]?.relationships || []).map(signature))
+    const existing = records.relationships.filter(r => known.has(signature(r)))
+    const additions = records.relationships.filter(r => !known.has(signature(r)))
+    const relationshipError = validateRelationshipChanges(records.people, existing, additions)
+    if (relationshipError) return res.status(400).json({ error: relationshipError })
+  }
   const saved = await upsertUserData(req.user.id, data, revision, getBearerToken(req))
   if (!saved) return res.status(409).json({ error: 'Newer data or session detected. Reload before saving.' })
   res.json({ success: true, revision: saved.revision })
