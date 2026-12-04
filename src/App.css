@@ -1314,3 +1314,57 @@ body{background:#fff}
   .auth-panel-inner,.auth-card--login .auth-head { gap:8px; }
   .auth-card--login .auth-copy h2 { font-size:2rem; margin-bottom:4px; }
 }
+
+/* Living botanical scene. Artwork is decorative and never reflows the form. */
+.auth-card--login .editorial-auth-art {
+  background: radial-gradient(ellipse at 50% 45%, #24513c 0%, #173e2d 43%, #102d21 100%);
+}
+.auth-card--login .editorial-auth-art::after { display:none; }
+.auth-card--login .auth-art-inner { animation:none; }
+.living-tree-scene {
+  position:relative; isolation:isolate; width:100%; height:100%;
+  min-width:0; min-height:0; align-self:stretch; display:grid; place-items:center;
+}
+.living-tree-art {
+  display:block; width:min(100%, 620px); height:100%; min-height:0;
+  max-height:100%; overflow:visible; pointer-events:none;
+}
+.living-grow {
+  stroke-dasharray:1; stroke-dashoffset:0;
+  animation:living-branch-draw 1.8s cubic-bezier(.22,1,.36,1) var(--grow-delay,0s) both;
+}
+.living-trunk { animation:living-trunk-reveal 1.3s ease-out both; }
+.living-halo { transform-origin:300px 195px; animation:living-light-breathe 11s ease-in-out infinite; }
+.living-leaf {
+  transform-origin:0 0; transform-box:view-box;
+  animation:living-leaf-appear .7s ease-out var(--leaf-grow,1.2s) both,
+    living-leaf-sway var(--leaf-duration,8s) ease-in-out var(--leaf-delay,0s) infinite;
+}
+.living-mote {
+  opacity:0; animation:living-mote-drift var(--mote-duration,12s) ease-in-out var(--mote-delay,0s) infinite;
+}
+@keyframes living-branch-draw { from { stroke-dashoffset:1; } to { stroke-dashoffset:0; } }
+@keyframes living-trunk-reveal { from { opacity:0; } to { opacity:.84; } }
+@keyframes living-leaf-appear { from { opacity:0; } to { opacity:1; } }
+@keyframes living-leaf-sway { 0%,100% { transform:rotate(-2deg); } 50% { transform:rotate(4deg); } }
+@keyframes living-light-breathe { 0%,100% { opacity:.55;transform:scale(.98); } 50% { opacity:.95;transform:scale(1.035); } }
+@keyframes living-mote-drift { 0%,100% { opacity:0;transform:translate(0,10px); } 25% { opacity:.42; } 70% { opacity:.2; } 90% { opacity:0;transform:translate(8px,-14px); } }
+.living-motion-control {
+  position:absolute; right:4px; bottom:4px; display:grid; place-items:center;
+  width:28px; height:28px; padding:0; border:1px solid #b9d1b640;
+  border-radius:50%; background:transparent; color:#d5e4cc; cursor:pointer;
+  opacity:.7; transition:opacity .2s,background .2s;
+}
+.living-motion-control:hover,.living-motion-control:focus-visible { opacity:1; background:#d5e4cc16; }
+.living-motion-control:focus-visible { outline:2px solid #d5e4cc; outline-offset:3px; }
+.living-tree-scene.is-paused .living-grow { animation:none; stroke-dashoffset:0; }
+.living-tree-scene.is-paused .living-trunk,.living-tree-scene.is-paused .living-leaf,.living-tree-scene.is-paused .living-halo { animation:none; }
+.living-tree-scene.is-paused .living-mote { animation:none; opacity:.16; }
+@media(max-width:850px) {
+  .auth-card--login .editorial-auth-art { background:#143c2c; }
+}
+@media(prefers-reduced-motion:reduce) {
+  .living-tree-scene * { animation:none!important; transition:none!important; }
+  .living-grow { stroke-dashoffset:0; }
+  .living-mote { opacity:.16; }
+}
